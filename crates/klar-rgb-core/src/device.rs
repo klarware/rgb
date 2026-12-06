@@ -49,7 +49,9 @@ const RAZER_REPORT_LEN: usize = 91; // 1 byte report ID (0x00) + 90 byte Razer r
 const RAZER_MAX_LEDS_PER_PACKET: usize = 20;
 
 #[cfg(any(target_os = "windows", test))]
-const ALIENFX_REPORT_LEN: usize = 65;
+const ALIENFX_V6_REPORT_LEN: usize = 65;
+#[cfg(any(target_os = "windows", test))]
+const ALIENFX_V4_REPORT_LEN: usize = 34;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -215,16 +217,54 @@ fn build_razer_custom_frame_report(
     build_razer_report(transaction_id, 0x0F, 0x03, &args[..data_len])
 }
 
-/// Build an AlienFX v6 65-byte direct-color packet for Alienware monitor zones.
+/// Build an AlienFX v6 65-byte direct-color packet for Alienware monitors (`0x92 0x37 ...`).
 #[cfg(any(target_os = "windows", test))]
-fn build_alienfx_v6_color_packet(zone_mask: u8, color: Rgb) -> [u8; ALIENFX_REPORT_LEN] {
-    let mut pkt = [0u8; ALIENFX_REPORT_LEN];
-    pkt[0] = 0x03; // Report ID
-    pkt[1] = 0x27; // Set direct color
-    pkt[2] = zone_mask;
+fn build_alienfx_v6_color_packet(zone_mask: u8, color: Rgb) -> [u8; ALIENFX_V6_REPORT_LEN] {
+    let mut pkt = [0xFFu8; ALIENFX_V6_REPORT_LEN];
+    pkt[0] = 0x00; // HID Report ID 0
+    pkt[1] = 0x92;
+    pkt[2] = 0x37;
+    pkt[3] = 0x0A; // payload length
+    pkt[4] = 0x00;
+    pkt[5] = 0x51;
+    pkt[6] = 0x87; // Color opcode
+    pkt[7] = 0xD0;
+    pkt[8] = 0x04; // Color type
+    pkt[9] = zone_mask;
+    pkt[10] = color.r;
+    pkt[11] = color.g;
+    pkt[12] = color.b;
+    pkt[13] = 0x64; // brightness = 100
+    pkt[14] = color.r ^ color.g ^ color.b ^ zone_mask ^ 0x08;
+    pkt
+}
+
+/// Build an AlienFX v4 34-byte direct-color packet (`0x00 0x03 0x27 ...`).
+#[cfg(any(target_os = "windows", test))]
+fn build_alienfx_v4_color_packet(zone_id: u8, color: Rgb) -> [u8; ALIENFX_V4_REPORT_LEN] {
+    let mut pkt = [0u8; ALIENFX_V4_REPORT_LEN];
+    pkt[0] = 0x00; // HID Report ID 0
+    pkt[1] = 0x03;
+    pkt[2] = 0x27; // SetOneColor
     pkt[3] = color.r;
     pkt[4] = color.g;
     pkt[5] = color.b;
+    pkt[6] = 0x00;
+    pkt[7] = 1; // 1 zone
+    pkt[8] = zone_id;
+    pkt
+}
+
+#[cfg(target_os = "windows")]
+fn build_alienfx_v4_control_packet(ctrl: u8) -> [u8; ALIENFX_V4_REPORT_LEN] {
+    let mut pkt = [0u8; ALIENFX_V4_REPORT_LEN];
+    pkt[0] = 0x00;
+    pkt[1] = 0x03;
+    pkt[2] = 0x21;
+    pkt[3] = 0x00;
+    pkt[4] = ctrl;
+    pkt[5] = 0xFF;
+    pkt[6] = 0xFF;
     pkt
 }
 
@@ -503,9 +543,17 @@ mod platform {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AlienFxProto {
+        Unknown,
+        V6,
+        V4,
+    }
+
     pub struct AlienwareMonitorDevice {
         info: DeviceInfo,
         device: HidDevice,
+        proto: AlienFxProto,
     }
 
     impl AlienwareMonitorDevice {
@@ -535,7 +583,32 @@ mod platform {
                     is_dry_run: false,
                 },
                 device,
+                proto: AlienFxProto::Unknown,
             })
+        }
+
+        fn apply_v6(&self, leds: &[Rgb]) -> Result<(), CoreError> {
+            for (zone, px) in leds.iter().take(4).enumerate() {
+                let mask = 1u8 << zone;
+                let pkt = build_alienfx_v6_color_packet(mask, *px);
+                self.device.write(&pkt).map_err(|e| {
+                    CoreError::Hid(format!("AlienFX v6 write failed (zone {zone}): {e}"))
+                })?;
+            }
+            Ok(())
+        }
+
+        fn apply_v4(&self, leds: &[Rgb]) -> Result<(), CoreError> {
+            let _ = self.device.write(&build_alienfx_v4_control_packet(4));
+            let _ = self.device.write(&build_alienfx_v4_control_packet(1));
+            for (zone, px) in leds.iter().take(4).enumerate() {
+                let pkt = build_alienfx_v4_color_packet(zone as u8, *px);
+                self.device.write(&pkt).map_err(|e| {
+                    CoreError::Hid(format!("AlienFX v4 write failed (zone {zone}): {e}"))
+                })?;
+            }
+            let _ = self.device.write(&build_alienfx_v4_control_packet(3));
+            Ok(())
         }
     }
 
@@ -548,18 +621,22 @@ mod platform {
             if leds.is_empty() {
                 return Ok(());
             }
-            for (zone, px) in leds.iter().take(4).enumerate() {
-                let mask = 1u8 << zone;
-                let pkt = build_alienfx_v6_color_packet(mask, *px);
-                self.device
-                    .write(&pkt)
-                    .map(|_| ())
-                    .or_else(|_| self.device.send_feature_report(&pkt))
-                    .map_err(|e| {
-                        CoreError::Hid(format!("Alienware monitor write failed (zone {zone}): {e}"))
-                    })?;
+            match self.proto {
+                AlienFxProto::V6 => self.apply_v6(leds),
+                AlienFxProto::V4 => self.apply_v4(leds),
+                AlienFxProto::Unknown => {
+                    if self.apply_v6(leds).is_ok() {
+                        self.proto = AlienFxProto::V6;
+                        crate::diag::info("Alienware monitor using AlienFX v6 (65-byte)");
+                        Ok(())
+                    } else {
+                        self.apply_v4(leds)?;
+                        self.proto = AlienFxProto::V4;
+                        crate::diag::info("Alienware monitor using AlienFX v4 (34-byte)");
+                        Ok(())
+                    }
+                }
             }
-            Ok(())
         }
     }
 }
@@ -929,11 +1006,25 @@ mod tests {
         let expected_crc = razer_frame[3..89].iter().fold(0u8, |acc, &b| acc ^ b);
         assert_eq!(razer_frame[89], expected_crc);
 
-        // AlienFX v6 monitor packet
+        // AlienFX v6 monitor packet (65-byte 0xFF-padded + checksum)
         let aw_pkt = build_alienfx_v6_color_packet(0x01, Rgb::new(255, 128, 0));
-        assert_eq!(aw_pkt[0], 0x03);
-        assert_eq!(aw_pkt[1], 0x27);
-        assert_eq!(aw_pkt[2], 0x01);
-        assert_eq!(&aw_pkt[3..6], &[255, 128, 0]);
+        assert_eq!(aw_pkt[0], 0x00);
+        assert_eq!(aw_pkt[1], 0x92);
+        assert_eq!(aw_pkt[2], 0x37);
+        assert_eq!(aw_pkt[6], 0x87);
+        assert_eq!(aw_pkt[9], 0x01);
+        assert_eq!(&aw_pkt[10..13], &[255, 128, 0]);
+        assert_eq!(aw_pkt[13], 0x64);
+        assert_eq!(aw_pkt[14], 255 ^ 128 ^ 0x01 ^ 0x08);
+        assert_eq!(aw_pkt[64], 0xFF);
+
+        // AlienFX v4 monitor packet (34-byte)
+        let aw4_pkt = build_alienfx_v4_color_packet(2, Rgb::new(10, 20, 30));
+        assert_eq!(aw4_pkt[0], 0x00);
+        assert_eq!(aw4_pkt[1], 0x03);
+        assert_eq!(aw4_pkt[2], 0x27);
+        assert_eq!(&aw4_pkt[3..6], &[10, 20, 30]);
+        assert_eq!(aw4_pkt[7], 1);
+        assert_eq!(aw4_pkt[8], 2);
     }
 }
