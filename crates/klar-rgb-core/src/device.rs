@@ -588,9 +588,104 @@ mod platform {
         V4,
     }
 
+    /// Raw Win32 HID handle wrapper so we can call `HidD_SetOutputReport` (EP0 control transfer),
+    /// which AlienFX v9 (193-byte) and v4 (34-byte) monitors require instead of `WriteFile`.
+    struct WinHidHandle(*mut std::ffi::c_void);
+    // SAFETY: The Win32 file handle is owned exclusively by `AlienwareMonitorDevice` inside a single worker thread.
+    unsafe impl Send for WinHidHandle {}
+
+    impl WinHidHandle {
+        fn open(path: &std::ffi::CStr) -> Result<Self, CoreError> {
+            use std::os::windows::ffi::OsStrExt;
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+            const OPEN_EXISTING: u32 = 3;
+            const INVALID_HANDLE_VALUE: isize = -1;
+
+            unsafe extern "system" {
+                fn CreateFileW(
+                    lp_file_name: *const u16,
+                    dw_desired_access: u32,
+                    dw_share_mode: u32,
+                    lp_security_attributes: *const std::ffi::c_void,
+                    dw_creation_disposition: u32,
+                    dw_flags_and_attributes: u32,
+                    h_template_file: *mut std::ffi::c_void,
+                ) -> *mut std::ffi::c_void;
+            }
+
+            let wide: Vec<u16> = std::ffi::OsStr::new(path.to_string_lossy().as_ref())
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: Valid NUL-terminated UTF-16 path passed to Win32 CreateFileW.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() || handle as isize == INVALID_HANDLE_VALUE {
+                return Err(CoreError::Hid(format!(
+                    "CreateFileW failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(Self(handle))
+        }
+
+        fn set_output_report(&self, buf: &[u8]) -> Result<(), CoreError> {
+            #[link(name = "hid")]
+            unsafe extern "system" {
+                fn HidD_SetOutputReport(
+                    hid_device_object: *mut std::ffi::c_void,
+                    report_buffer: *const std::ffi::c_void,
+                    report_buffer_length: u32,
+                ) -> u8;
+            }
+            // SAFETY: Valid owned HID handle and byte slice pointer/length.
+            let ok = unsafe {
+                HidD_SetOutputReport(
+                    self.0,
+                    buf.as_ptr().cast::<std::ffi::c_void>(),
+                    buf.len() as u32,
+                )
+            };
+            if ok == 0 {
+                Err(CoreError::Hid(format!(
+                    "HidD_SetOutputReport({}B) failed: {}",
+                    buf.len(),
+                    std::io::Error::last_os_error()
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Drop for WinHidHandle {
+        fn drop(&mut self) {
+            unsafe extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            // SAFETY: Closes the owned Win32 handle once on drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
     pub struct AlienwareMonitorDevice {
         info: DeviceInfo,
         device: HidDevice,
+        win_handle: Option<WinHidHandle>,
         proto: AlienFxProto,
     }
 
@@ -606,6 +701,7 @@ mod platform {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("Alienware Monitor AlienFX")
                 .to_owned();
+            let win_handle = WinHidHandle::open(target.path()).ok();
             let device = target
                 .open_device(&api)
                 .map_err(|e| CoreError::Hid(format!("failed to open {vid:04X}:{pid:04X}: {e}")))?;
@@ -621,10 +717,11 @@ mod platform {
                 Err(e) => format!("desc_err={e}"),
             };
             crate::diag::info(&format!(
-                "opened {product} ({vid:04X}:{pid:04X}, iface={}, usage_page=0x{:04X}, usage=0x{:04X}, {desc_info})",
+                "opened {product} ({vid:04X}:{pid:04X}, iface={}, usage_page=0x{:04X}, usage=0x{:04X}, win_handle={}, {desc_info})",
                 target.interface_number(),
                 target.usage_page(),
                 target.usage(),
+                win_handle.is_some(),
             ));
             Ok(Self {
                 info: DeviceInfo {
@@ -637,19 +734,30 @@ mod platform {
                     is_dry_run: false,
                 },
                 device,
+                win_handle,
                 proto: AlienFxProto::Unknown,
             })
+        }
+
+        fn send_output(&self, pkt: &[u8]) -> Result<(), CoreError> {
+            if let Some(ref h) = self.win_handle
+                && h.set_output_report(pkt).is_ok()
+            {
+                return Ok(());
+            }
+            self.device
+                .write(pkt)
+                .map(|_| ())
+                .map_err(|e| CoreError::Hid(format!("HID write({}B) failed: {e}", pkt.len())))
         }
 
         fn apply_v9(&self, leds: &[Rgb]) -> Result<(), CoreError> {
             for (zone, px) in leds.iter().take(4).enumerate() {
                 let mask = 1u8 << zone;
                 let pkt = build_alienfx_v9_color_packet(mask, *px);
-                self.device.write(&pkt).map_err(|e| {
-                    CoreError::Hid(format!("AlienFX v9 write failed (zone {zone}): {e}"))
-                })?;
+                self.send_output(&pkt)?;
             }
-            let _ = self.device.write(&build_alienfx_v9_update_packet());
+            let _ = self.send_output(&build_alienfx_v9_update_packet());
             Ok(())
         }
 
@@ -665,15 +773,13 @@ mod platform {
         }
 
         fn apply_v4(&self, leds: &[Rgb]) -> Result<(), CoreError> {
-            let _ = self.device.write(&build_alienfx_v4_control_packet(4));
-            let _ = self.device.write(&build_alienfx_v4_control_packet(1));
+            let _ = self.send_output(&build_alienfx_v4_control_packet(4));
+            let _ = self.send_output(&build_alienfx_v4_control_packet(1));
             for (zone, px) in leds.iter().take(4).enumerate() {
                 let pkt = build_alienfx_v4_color_packet(zone as u8, *px);
-                self.device.write(&pkt).map_err(|e| {
-                    CoreError::Hid(format!("AlienFX v4 write failed (zone {zone}): {e}"))
-                })?;
+                self.send_output(&pkt)?;
             }
-            let _ = self.device.write(&build_alienfx_v4_control_packet(3));
+            let _ = self.send_output(&build_alienfx_v4_control_packet(3));
             Ok(())
         }
     }
