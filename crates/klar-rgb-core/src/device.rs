@@ -571,7 +571,23 @@ mod platform {
             let device = target
                 .open_device(&api)
                 .map_err(|e| CoreError::Hid(format!("failed to open {vid:04X}:{pid:04X}: {e}")))?;
-            crate::diag::info(&format!("opened {product} ({vid:04X}:{pid:04X})"));
+            let mut desc = [0u8; 256];
+            let desc_info = match device.get_report_descriptor(&mut desc) {
+                Ok(n) => {
+                    let hex: Vec<String> = desc[..n.min(64)]
+                        .iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect();
+                    format!("desc({n}B)={}", hex.join(" "))
+                }
+                Err(e) => format!("desc_err={e}"),
+            };
+            crate::diag::info(&format!(
+                "opened {product} ({vid:04X}:{pid:04X}, iface={}, usage_page=0x{:04X}, usage=0x{:04X}, {desc_info})",
+                target.interface_number(),
+                target.usage_page(),
+                target.usage(),
+            ));
             Ok(Self {
                 info: DeviceInfo {
                     id: format!("alienware:{vid:04x}:{pid:04x}"),
@@ -923,8 +939,14 @@ impl AsyncRgbWorker {
                 };
                 if let Some(leds) = frame {
                     let res = output.apply(&leds);
+                    let new_err = res.err().map(|e| e.to_string());
                     if let Ok(mut guard) = bg.state.lock() {
-                        guard.last_error = res.err().map(|e| e.to_string());
+                        if let Some(ref e) = new_err
+                            && guard.last_error.as_deref() != Some(e.as_str())
+                        {
+                            crate::diag::error(&format!("[{}] {e}", output.info().name));
+                        }
+                        guard.last_error = new_err;
                     }
                 }
             }
