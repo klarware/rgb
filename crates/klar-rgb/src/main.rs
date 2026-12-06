@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use klar_rgb_core::{
-    AsusAuraUsbDevice, DryRunDevice, LedStrip, RgbOutput, ScriptRunner, default_scripts_dir, diag,
-    list_hid_devices,
+    AsusAuraUsbDevice, AsyncRgbWorker, DryRunDevice, LedStrip, RgbOutput, ScriptRunner,
+    default_scripts_dir, diag, list_hid_devices,
 };
 use klar_rgb_gui::GuiConfig;
 
@@ -38,10 +38,6 @@ struct Cli {
     /// Number of LEDs in the strip (1..=120)
     #[arg(long, global = true, default_value_t = 30)]
     leds: usize,
-
-    /// Target update rate in frames per second (5..=60)
-    #[arg(long, global = true, default_value_t = 30)]
-    fps: u32,
 
     /// Custom directory for `.rhai` scripts
     #[arg(long, value_name = "DIR")]
@@ -103,7 +99,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Sub::Run { script, duration }) => {
-            run_headless(script, cli.dry_run, cli.leds, cli.fps, duration)
+            run_headless(script, cli.dry_run, cli.leds, duration)
         }
         None => {
             let scripts_dir = cli.scripts_dir.unwrap_or_else(default_scripts_dir);
@@ -112,7 +108,6 @@ fn main() -> ExitCode {
                 initial_script: None,
                 dry_run: cli.dry_run,
                 led_count: cli.leds,
-                fps: cli.fps,
             };
             if let Err(e) = klar_rgb_gui::run(cfg) {
                 diag::error(&format!("gui exited with error: {e}"));
@@ -125,15 +120,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_headless(
-    script: PathBuf,
-    dry_run: bool,
-    leds: usize,
-    fps: u32,
-    duration: Option<f64>,
-) -> ExitCode {
+fn run_headless(script: PathBuf, dry_run: bool, leds: usize, duration: Option<f64>) -> ExitCode {
     let led_count = leds.clamp(1, 120);
-    let fps = fps.clamp(5, 60);
     let src = match fs::read_to_string(&script) {
         Ok(s) => s,
         Err(e) => {
@@ -150,7 +138,7 @@ fn run_headless(
     };
     let mut last_mtime = fs::metadata(&script).and_then(|m| m.modified()).ok();
 
-    let mut output: Box<dyn RgbOutput> = if dry_run {
+    let output: Box<dyn RgbOutput> = if dry_run {
         Box::new(DryRunDevice::new(led_count))
     } else {
         let devices = list_hid_devices();
@@ -167,16 +155,17 @@ fn run_headless(
         }
     };
 
+    let worker = AsyncRgbWorker::spawn(output);
     println!(
-        "klar-rgb: running '{}' on {} ({led_count} LEDs @ {fps} FPS)",
+        "klar-rgb: running '{}' on {} ({led_count} LEDs, script-paced)",
         script.display(),
-        output.info().name
+        worker.info().name
     );
 
     let strip = LedStrip::new(led_count);
     let start = Instant::now();
-    let frame_dt = Duration::from_millis((1000 / fps) as u64);
     let mut last_check = Instant::now();
+    let mut needs_tick = true;
 
     loop {
         let t = start.elapsed().as_secs_f64();
@@ -196,6 +185,7 @@ fn run_headless(
                     match ScriptRunner::compile(&new_src) {
                         Ok(new_runner) => {
                             runner = new_runner;
+                            needs_tick = true;
                             println!("klar-rgb: hot-reloaded '{}'", script.display());
                         }
                         Err(e) => eprintln!("klar-rgb: reload error: {e}"),
@@ -204,28 +194,39 @@ fn run_headless(
             }
         }
 
-        if let Err(e) = runner.tick(t, &strip) {
-            eprintln!("klar-rgb: {e}");
-            return ExitCode::FAILURE;
+        if !needs_tick {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
         }
-        let snap = strip.snapshot();
-        if let Err(e) = output.apply(&snap) {
-            eprintln!("klar-rgb: {e}");
-            return ExitCode::FAILURE;
-        }
-        if dry_run && duration.is_some() {
-            // Print a compact preview on dry-run finite runs
-            if let Some(first) = snap.first() {
-                println!(
-                    "t={t:.2}s  led[0]=({},{},{})  ({} LEDs)",
-                    first.r,
-                    first.g,
-                    first.b,
-                    snap.len()
-                );
+
+        let next_delay = match runner.tick(t, &strip) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("klar-rgb: {e}");
+                return ExitCode::FAILURE;
             }
+        };
+        let snap = strip.snapshot();
+        worker.send(snap.clone());
+        if let Some(err) = worker.last_error() {
+            eprintln!("klar-rgb: HID error: {err}");
         }
-        std::thread::sleep(frame_dt);
+        if dry_run
+            && duration.is_some()
+            && let Some(first) = snap.first()
+        {
+            println!(
+                "t={t:.2}s  led[0]=({},{},{})  ({} LEDs)",
+                first.r,
+                first.g,
+                first.b,
+                snap.len()
+            );
+        }
+        match next_delay {
+            Some(delay) => std::thread::sleep(delay),
+            None => needs_tick = false,
+        }
     }
 
     ExitCode::SUCCESS

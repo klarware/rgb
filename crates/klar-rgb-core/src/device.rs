@@ -431,6 +431,103 @@ mod platform {
 
 pub use platform::{AsusAuraUsbDevice, list_hid_devices};
 
+/// Non-blocking background worker that owns an `RgbOutput` and always sends the
+/// latest LED frame without stalling the UI or script thread on USB HID I/O.
+pub struct AsyncRgbWorker {
+    info: DeviceInfo,
+    shared: std::sync::Arc<WorkerShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+struct WorkerShared {
+    state: std::sync::Mutex<WorkerState>,
+    cvar: std::sync::Condvar,
+}
+
+struct WorkerState {
+    pending_frame: Option<Vec<Rgb>>,
+    last_error: Option<String>,
+    shutdown: bool,
+}
+
+impl AsyncRgbWorker {
+    pub fn spawn(mut output: Box<dyn RgbOutput>) -> Self {
+        let info = output.info().clone();
+        let shared = std::sync::Arc::new(WorkerShared {
+            state: std::sync::Mutex::new(WorkerState {
+                pending_frame: None,
+                last_error: None,
+                shutdown: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+        });
+        let bg = std::sync::Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            loop {
+                let frame = {
+                    let mut guard = match bg.state.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while guard.pending_frame.is_none() && !guard.shutdown {
+                        guard = match bg.cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard.pending_frame.take()
+                };
+                if let Some(leds) = frame {
+                    let res = output.apply(&leds);
+                    if let Ok(mut guard) = bg.state.lock() {
+                        guard.last_error = res.err().map(|e| e.to_string());
+                    }
+                }
+            }
+        });
+        Self {
+            info,
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    /// Queue the latest frame for the background thread (overwriting any unsent older frame).
+    pub fn send(&self, leds: Vec<Rgb>) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.pending_frame = Some(leds);
+            self.shared.cvar.notify_one();
+        }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.shared
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| g.last_error.clone())
+    }
+}
+
+impl Drop for AsyncRgbWorker {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.shutdown = true;
+            self.shared.cvar.notify_one();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

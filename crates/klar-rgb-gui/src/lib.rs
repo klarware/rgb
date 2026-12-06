@@ -14,8 +14,8 @@ use iced::{
     Subscription, Task, Theme, mouse, time, window,
 };
 use klar_rgb_core::{
-    AsusAuraUsbDevice, DeviceInfo, DryRunDevice, LedStrip, Rgb, RgbOutput, ScriptRunner,
-    ensure_scripts_dir, list_hid_devices, list_scripts,
+    AsusAuraUsbDevice, AsyncRgbWorker, DeviceInfo, DryRunDevice, LedStrip, Rgb, RgbOutput,
+    ScriptRunner, ensure_scripts_dir, list_hid_devices, list_scripts,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-rgb-64.rgba");
@@ -37,12 +37,11 @@ pub struct GuiConfig {
     pub initial_script: Option<PathBuf>,
     pub dry_run: bool,
     pub led_count: usize,
-    pub fps: u32,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
-    Tick,
+    Tick(u64),
     CheckHotReload,
     SelectScript(PathBuf),
     NewScript,
@@ -52,7 +51,6 @@ enum Message {
     SaveAndReload,
     TogglePlay,
     ChangeLedCount(isize),
-    ChangeFps(isize),
     KeyEvent {
         key: Key,
         modified_key: Key,
@@ -72,20 +70,20 @@ struct GuiApp {
     script_error: Option<String>,
     devices: Vec<DeviceInfo>,
     selected_device_idx: usize,
-    output: Box<dyn RgbOutput>,
+    worker: AsyncRgbWorker,
     strip: LedStrip,
     preview: Vec<Rgb>,
     led_count: usize,
-    fps: u32,
+    last_interval: Option<Duration>,
+    tick_gen: u64,
     playing: bool,
     start_time: Instant,
     status_msg: String,
 }
 
 impl GuiApp {
-    fn new(cfg: GuiConfig) -> Self {
+    fn new(cfg: GuiConfig) -> (Self, Task<Message>) {
         let led_count = cfg.led_count.clamp(1, 120);
-        let fps = cfg.fps.clamp(5, 60);
         let scripts = ensure_scripts_dir(&cfg.scripts_dir).unwrap_or_default();
 
         let mut devices = vec![DeviceInfo {
@@ -128,11 +126,12 @@ impl GuiApp {
             script_error: None,
             devices,
             selected_device_idx,
-            output,
+            worker: AsyncRgbWorker::spawn(output),
             strip: LedStrip::new(led_count),
             preview: vec![Rgb::BLACK; led_count],
             led_count,
-            fps,
+            last_interval: None,
+            tick_gen: 0,
             playing: true,
             start_time: Instant::now(),
             status_msg,
@@ -142,10 +141,12 @@ impl GuiApp {
             .initial_script
             .filter(|p| p.is_file())
             .or_else(|| app.scripts.first().cloned());
-        if let Some(path) = initial {
-            app.load_script_from_disk(path);
-        }
-        app
+        let task = if let Some(path) = initial {
+            app.load_script_from_disk(path)
+        } else {
+            Task::none()
+        };
+        (app, task)
     }
 
     fn title(&self) -> String {
@@ -161,57 +162,75 @@ impl GuiApp {
         }
     }
 
-    fn load_script_from_disk(&mut self, path: PathBuf) {
+    fn load_script_from_disk(&mut self, path: PathBuf) -> Task<Message> {
         match fs::read_to_string(&path) {
             Ok(src) => {
                 self.active_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
                 self.active_script = Some(path);
                 self.editor_content = text_editor::Content::with_text(&src);
                 self.dirty = false;
-                self.compile_source(&src);
+                self.compile_source(&src)
             }
             Err(e) => {
                 self.script_error = Some(format!("Failed to read script: {e}"));
+                Task::none()
             }
         }
     }
 
-    fn compile_source(&mut self, src: &str) {
+    fn compile_source(&mut self, src: &str) -> Task<Message> {
         match ScriptRunner::compile(src) {
             Ok(runner) => {
                 self.runner = Some(runner);
                 self.script_error = None;
-                self.run_one_tick();
+                self.tick_gen = self.tick_gen.wrapping_add(1);
+                self.run_tick_and_schedule()
             }
             Err(e) => {
                 self.script_error = Some(e.to_string());
+                Task::none()
             }
         }
     }
 
-    fn run_one_tick(&mut self) {
+    fn run_tick_and_schedule(&mut self) -> Task<Message> {
         let Some(ref runner) = self.runner else {
-            return;
+            return Task::none();
         };
         let t = self.start_time.elapsed().as_secs_f64();
         match runner.tick(t, &self.strip) {
-            Ok(()) => {
+            Ok(next_delay) => {
+                self.last_interval = next_delay;
                 self.preview = self.strip.snapshot();
-                if let Err(e) = self.output.apply(&self.preview) {
-                    self.status_msg = format!("HID write error: {e}");
+                self.worker.send(self.preview.clone());
+                if let Some(err) = self.worker.last_error() {
+                    self.status_msg = format!("HID write error: {err}");
                 }
+                if self.playing
+                    && let Some(delay) = next_delay
+                {
+                    let expected_gen = self.tick_gen;
+                    return Task::perform(
+                        async move {
+                            tokio::time::sleep(delay).await;
+                        },
+                        move |_| Message::Tick(expected_gen),
+                    );
+                }
+                Task::none()
             }
             Err(e) => {
                 self.script_error = Some(e.to_string());
+                Task::none()
             }
         }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick => {
-                if self.playing {
-                    self.run_one_tick();
+            Message::Tick(expected_gen) => {
+                if self.playing && expected_gen == self.tick_gen {
+                    return self.run_tick_and_schedule();
                 }
             }
             Message::CheckHotReload => {
@@ -221,13 +240,13 @@ impl GuiApp {
                     && self.active_mtime != Some(mtime)
                 {
                     let p = path.clone();
-                    self.load_script_from_disk(p);
                     self.status_msg = "Hot-reloaded from disk".to_owned();
+                    return self.load_script_from_disk(p);
                 }
             }
             Message::SelectScript(path) => {
-                self.load_script_from_disk(path);
                 self.status_msg = "Loaded script".to_owned();
+                return self.load_script_from_disk(path);
             }
             Message::NewScript => {
                 let mut idx = 1usize;
@@ -238,13 +257,13 @@ impl GuiApp {
                     }
                     idx += 1;
                 };
-                let template = "// Custom Klar RGB script\nfn tick(t, leds) {\n    let n = leds.len();\n    for i in 0..n {\n        leds.set_hsv(i, (t * 45.0 + i * 10.0) % 360.0, 1.0, 0.7);\n    }\n}\n";
+                let template = "// Custom Klar RGB script\n// Return seconds until next tick (or 0.0 for static)\nfn tick(t, leds) {\n    let n = leds.len();\n    for i in 0..n {\n        leds.set_hsv(i, (t * 45.0 + i * 10.0) % 360.0, 1.0, 0.7);\n    }\n    1.0 / 30.0\n}\n";
                 if let Err(e) = fs::write(&path, template) {
                     self.status_msg = format!("Create failed: {e}");
                 } else {
                     self.scripts = list_scripts(&self.scripts_dir);
-                    self.load_script_from_disk(path);
                     self.status_msg = "Created new script".to_owned();
+                    return self.load_script_from_disk(path);
                 }
             }
             Message::RescanDevices => {
@@ -272,13 +291,15 @@ impl GuiApp {
                 if let Some(dev) = self.devices.get(idx).cloned() {
                     if dev.is_dry_run {
                         self.selected_device_idx = idx;
-                        self.output = Box::new(DryRunDevice::new(self.led_count));
+                        self.worker =
+                            AsyncRgbWorker::spawn(Box::new(DryRunDevice::new(self.led_count)));
                         self.status_msg = "Switched to Dry Run".to_owned();
                     } else {
                         match AsusAuraUsbDevice::open(dev.vid, dev.pid) {
                             Ok(hid) => {
                                 self.selected_device_idx = idx;
-                                self.output = Box::new(hid);
+                                self.worker = AsyncRgbWorker::spawn(Box::new(hid));
+                                self.worker.send(self.preview.clone());
                                 self.status_msg = format!("Connected: {}", dev.name);
                             }
                             Err(e) => {
@@ -302,36 +323,37 @@ impl GuiApp {
                         Ok(()) => {
                             self.active_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
                             self.dirty = false;
-                            self.compile_source(&src);
+                            let task = self.compile_source(&src);
                             if self.script_error.is_none() {
                                 self.status_msg = "Saved & reloaded".to_owned();
                             }
+                            return task;
                         }
                         Err(e) => {
                             self.status_msg = format!("Save failed: {e}");
                         }
                     }
                 } else {
-                    self.compile_source(&src);
+                    return self.compile_source(&src);
                 }
             }
             Message::TogglePlay => {
                 self.playing = !self.playing;
-                self.status_msg = if self.playing {
-                    "Running".to_owned()
+                self.tick_gen = self.tick_gen.wrapping_add(1);
+                if self.playing {
+                    self.status_msg = "Running".to_owned();
+                    return self.run_tick_and_schedule();
                 } else {
-                    "Paused".to_owned()
-                };
+                    self.status_msg = "Paused".to_owned();
+                }
             }
             Message::ChangeLedCount(delta) => {
                 let next = (self.led_count as isize + delta).clamp(1, 120) as usize;
                 self.led_count = next;
                 self.strip.resize(next);
                 self.preview.resize(next, Rgb::BLACK);
-                self.run_one_tick();
-            }
-            Message::ChangeFps(delta) => {
-                self.fps = (self.fps as isize + delta).clamp(5, 60) as u32;
+                self.tick_gen = self.tick_gen.wrapping_add(1);
+                return self.run_tick_and_schedule();
             }
             Message::KeyEvent {
                 key,
@@ -379,8 +401,6 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let interval_ms = (1000 / self.fps.max(1)) as u64;
-        let ticks = time::every(Duration::from_millis(interval_ms)).map(|_| Message::Tick);
         let hot_reload = time::every(Duration::from_secs(1)).map(|_| Message::CheckHotReload);
         let keys = event::listen_with(|evt, _status, _id| match evt {
             Event::Keyboard(keyboard::Event::KeyPressed {
@@ -396,12 +416,18 @@ impl GuiApp {
             _ => None,
         });
         let close = window::close_requests().map(|_| Message::ExitApp);
-        Subscription::batch([ticks, hot_reload, keys, close])
+        Subscription::batch([hot_reload, keys, close])
     }
 
     fn view(&self) -> Element<'_, Message> {
         let play_label = if self.playing { "Pause" } else { "Play" };
         let play_bg = if self.playing { BG_OK } else { BG_SELECTED };
+        let pace_label = match self.last_interval {
+            Some(d) if d.as_secs_f64() > 0.0 => {
+                format!("{:.0} FPS", (1.0 / d.as_secs_f64()).round())
+            }
+            _ => "Static".to_owned(),
+        };
 
         let toolbar = container(
             row![
@@ -411,10 +437,7 @@ impl GuiApp {
                 toolbar_button("-", BG_CHROME, Message::ChangeLedCount(-5)),
                 text(format!("{}", self.led_count)).size(12).color(FG_TEXT),
                 toolbar_button("+", BG_CHROME, Message::ChangeLedCount(5)),
-                text("FPS:").size(12).color(FG_MUTED),
-                toolbar_button("-", BG_CHROME, Message::ChangeFps(-5)),
-                text(format!("{}", self.fps)).size(12).color(FG_TEXT),
-                toolbar_button("+", BG_CHROME, Message::ChangeFps(5)),
+                text(format!("Pace: {pace_label}")).size(12).color(FG_MUTED),
                 horizontal_space(),
                 text(&self.status_msg).size(11).color(FG_MUTED),
             ]
@@ -520,10 +543,10 @@ impl GuiApp {
             row![
                 text(format!("Scripts: {dir_str}")).size(11).color(FG_MUTED),
                 horizontal_space(),
-                text(if self.output.info().is_dry_run {
+                text(if self.worker.info().is_dry_run {
                     "Mode: Dry Run (no hardware writes)"
                 } else {
-                    "Mode: Live USB HID (volatile)"
+                    "Mode: Live USB HID (background thread, volatile)"
                 })
                 .size(11)
                 .color(FG_MUTED),
@@ -671,7 +694,6 @@ fn fast_exit() -> Task<Message> {
 
 /// Launch the cross-platform `iced` GUI frontend.
 pub fn run(cfg: GuiConfig) -> iced::Result {
-    let initial = GuiApp::new(cfg);
     let icon = window::icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
     iced::application(GuiApp::title, GuiApp::update, GuiApp::view)
         .subscription(GuiApp::subscription)
@@ -681,7 +703,7 @@ pub fn run(cfg: GuiConfig) -> iced::Result {
             exit_on_close_request: false,
             ..window::Settings::default()
         })
-        .run_with(move || (initial, Task::none()))
+        .run_with(move || GuiApp::new(cfg))
 }
 
 #[cfg(test)]
@@ -692,16 +714,16 @@ mod tests {
     #[test]
     fn gui_seeds_starter_scripts_and_ticks_in_dry_run() {
         let dir = TempDir::new().unwrap();
-        let mut app = GuiApp::new(GuiConfig {
+        let (mut app, _task) = GuiApp::new(GuiConfig {
             scripts_dir: dir.path().to_path_buf(),
             initial_script: None,
             dry_run: true,
             led_count: 10,
-            fps: 30,
         });
         assert!(!app.scripts.is_empty());
         assert!(app.script_error.is_none());
-        let _ = app.update(Message::Tick);
+        let expected_gen = app.tick_gen;
+        let _ = app.update(Message::Tick(expected_gen));
         assert_eq!(app.preview.len(), 10);
     }
 }
