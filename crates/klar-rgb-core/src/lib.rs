@@ -5,7 +5,8 @@ pub mod led;
 pub mod script;
 
 pub use device::{
-    AsusAuraUsbDevice, AsyncRgbWorker, DeviceInfo, DryRunDevice, RgbOutput, list_hid_devices,
+    AsusAuraUsbDevice, AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, RgbOutput,
+    list_hid_devices, open_device,
 };
 pub use error::CoreError;
 pub use led::{LedStrip, Rgb, hsv_to_rgb};

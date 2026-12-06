@@ -14,8 +14,8 @@ use iced::{
     Subscription, Task, Theme, mouse, time, window,
 };
 use klar_rgb_core::{
-    AsusAuraUsbDevice, AsyncRgbWorker, DeviceInfo, DryRunDevice, LedStrip, Rgb, RgbOutput,
-    ScriptRunner, ensure_scripts_dir, list_hid_devices, list_scripts,
+    AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, LedStrip, Rgb, RgbOutput, ScriptRunner,
+    ensure_scripts_dir, list_hid_devices, list_scripts, open_device,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-rgb-64.rgba");
@@ -89,6 +89,7 @@ impl GuiApp {
         let mut devices = vec![DeviceInfo {
             id: "dry-run".to_owned(),
             name: "Dry Run (Preview Only)".to_owned(),
+            kind: DeviceKind::DryRun,
             vid: 0,
             pid: 0,
             default_led_count: led_count,
@@ -99,8 +100,8 @@ impl GuiApp {
         let (selected_device_idx, output, status_msg): (usize, Box<dyn RgbOutput>, String) =
             if !cfg.dry_run && devices.len() > 1 {
                 let d = &devices[1];
-                match AsusAuraUsbDevice::open(d.vid, d.pid) {
-                    Ok(dev) => (1, Box::new(dev), format!("Connected: {}", d.name)),
+                match open_device(d) {
+                    Ok(dev) => (1, dev, format!("Connected: {}", d.name)),
                     Err(e) => (
                         0,
                         Box::new(DryRunDevice::new(led_count)),
@@ -274,6 +275,7 @@ impl GuiApp {
                 let mut devices = vec![DeviceInfo {
                     id: "dry-run".to_owned(),
                     name: "Dry Run (Preview Only)".to_owned(),
+                    kind: DeviceKind::DryRun,
                     vid: 0,
                     pid: 0,
                     default_led_count: self.led_count,
@@ -289,22 +291,23 @@ impl GuiApp {
             }
             Message::SelectDevice(idx) => {
                 if let Some(dev) = self.devices.get(idx).cloned() {
-                    if dev.is_dry_run {
-                        self.selected_device_idx = idx;
-                        self.worker =
-                            AsyncRgbWorker::spawn(Box::new(DryRunDevice::new(self.led_count)));
-                        self.status_msg = "Switched to Dry Run".to_owned();
-                    } else {
-                        match AsusAuraUsbDevice::open(dev.vid, dev.pid) {
-                            Ok(hid) => {
-                                self.selected_device_idx = idx;
-                                self.worker = AsyncRgbWorker::spawn(Box::new(hid));
-                                self.worker.send(self.preview.clone());
-                                self.status_msg = format!("Connected: {}", dev.name);
-                            }
-                            Err(e) => {
-                                self.status_msg = format!("Open failed: {e}");
-                            }
+                    match open_device(&dev) {
+                        Ok(hid) => {
+                            self.selected_device_idx = idx;
+                            self.led_count = dev.default_led_count.clamp(1, 120);
+                            self.strip.resize(self.led_count);
+                            self.preview.resize(self.led_count, Rgb::BLACK);
+                            self.worker = AsyncRgbWorker::spawn(hid);
+                            self.status_msg = if dev.is_dry_run {
+                                "Switched to Dry Run".to_owned()
+                            } else {
+                                format!("Connected: {}", dev.name)
+                            };
+                            self.tick_gen = self.tick_gen.wrapping_add(1);
+                            return self.run_tick_and_schedule();
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Open failed: {e}");
                         }
                     }
                 }

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use klar_rgb_core::{
-    AsusAuraUsbDevice, AsyncRgbWorker, DryRunDevice, LedStrip, RgbOutput, ScriptRunner,
-    default_scripts_dir, diag, list_hid_devices,
+    AsyncRgbWorker, DryRunDevice, LedStrip, RgbOutput, ScriptRunner, default_scripts_dir, diag,
+    list_hid_devices, open_device,
 };
 use klar_rgb_gui::GuiConfig;
 
@@ -146,8 +146,8 @@ fn run_headless(script: PathBuf, dry_run: bool, leds: usize, duration: Option<f6
             eprintln!("klar-rgb: no supported USB HID RGB device found (use --dry-run to preview)");
             return ExitCode::FAILURE;
         };
-        match AsusAuraUsbDevice::open(dev.vid, dev.pid) {
-            Ok(d) => Box::new(d),
+        match open_device(dev) {
+            Ok(d) => d,
             Err(e) => {
                 eprintln!("klar-rgb: {e}");
                 return ExitCode::FAILURE;

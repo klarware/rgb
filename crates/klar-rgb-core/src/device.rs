@@ -7,6 +7,34 @@ const ASUS_AURA_USB_PIDS: &[u16] = &[
     0x19AF, 0x18F3, 0x1939, 0x1A5C, 0x1B11, 0x1872, 0x18A3, 0x18A5,
 ];
 
+/// Known Razer USB HID mouse Product IDs (Vendor ID `0x1532`).
+pub const RAZER_VID: u16 = 0x1532;
+struct RazerDeviceSpec {
+    pid: u16,
+    name: &'static str,
+    led_count: usize,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    transaction_id: u8,
+}
+const RAZER_SPECS: &[RazerDeviceSpec] = &[
+    RazerDeviceSpec {
+        pid: 0x0099,
+        name: "Razer Basilisk V3",
+        led_count: 13,
+        transaction_id: 0x3F,
+    },
+    RazerDeviceSpec {
+        pid: 0x00C8,
+        name: "Razer Pro Click V2 Vertical",
+        led_count: 18,
+        transaction_id: 0x1F,
+    },
+];
+
+/// Known Alienware / Dell Monitor AlienFX USB HID Product IDs (Vendor ID `0x187C`).
+pub const ALIENWARE_VID: u16 = 0x187C;
+const ALIENWARE_MONITOR_PIDS: &[u16] = &[0x1015, 0x0550, 0x0551, 0x1001, 0x1002, 0x1008, 0x1010];
+
 const AURA_REPORT_ID: u8 = 0xEC;
 #[cfg(target_os = "windows")]
 const AURA_CMD_CONFIG: u8 = 0xB0;
@@ -15,11 +43,28 @@ const AURA_CMD_DIRECT_SET: u8 = 0x40;
 const AURA_PACKET_LEN: usize = 65;
 const AURA_MAX_LEDS_PER_PACKET: usize = 20;
 
+#[cfg(any(target_os = "windows", test))]
+const RAZER_REPORT_LEN: usize = 91; // 1 byte report ID (0x00) + 90 byte Razer report
+#[cfg(any(target_os = "windows", test))]
+const RAZER_MAX_LEDS_PER_PACKET: usize = 20;
+
+#[cfg(any(target_os = "windows", test))]
+const ALIENFX_REPORT_LEN: usize = 65;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    DryRun,
+    AsusAura,
+    RazerChroma,
+    AlienwareMonitor,
+}
+
 /// Metadata describing a discovered RGB device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
+    pub kind: DeviceKind,
     pub vid: u16,
     pub pid: u16,
     pub default_led_count: usize,
@@ -44,6 +89,7 @@ impl DryRunDevice {
             info: DeviceInfo {
                 id: "dry-run".to_owned(),
                 name: "Dry Run (Preview Only)".to_owned(),
+                kind: DeviceKind::DryRun,
                 vid: 0,
                 pid: 0,
                 default_led_count: led_count,
@@ -68,6 +114,10 @@ impl RgbOutput for DryRunDevice {
         self.last_frame.extend_from_slice(leds);
         Ok(())
     }
+}
+
+fn find_razer_spec(pid: u16) -> Option<&'static RazerDeviceSpec> {
+    RAZER_SPECS.iter().find(|s| s.pid == pid)
 }
 
 fn build_direct_mode_packet(channel: u8) -> [u8; AURA_PACKET_LEN] {
@@ -100,6 +150,84 @@ fn build_direct_rgb_packet(
     pkt
 }
 
+/// Build a 91-byte Razer HID Feature Report (`[0x00, 90-byte Razer packet]`) with XOR CRC.
+#[cfg(any(target_os = "windows", test))]
+fn build_razer_report(
+    transaction_id: u8,
+    command_class: u8,
+    command_id: u8,
+    args: &[u8],
+) -> [u8; RAZER_REPORT_LEN] {
+    let mut buf = [0u8; RAZER_REPORT_LEN];
+    buf[0] = 0x00; // HID report ID
+    buf[1] = 0x00; // status = new command
+    buf[2] = transaction_id;
+    buf[3] = 0x00; // remaining packets high
+    buf[4] = 0x00; // remaining packets low
+    buf[5] = 0x00; // protocol type
+    let len = args.len().min(80);
+    buf[6] = len as u8;
+    buf[7] = command_class;
+    buf[8] = command_id;
+    buf[9..9 + len].copy_from_slice(&args[..len]);
+    let mut crc = 0u8;
+    for &b in &buf[3..89] {
+        crc ^= b;
+    }
+    buf[89] = crc;
+    buf[90] = 0x00;
+    buf
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_razer_custom_mode_report(transaction_id: u8) -> [u8; RAZER_REPORT_LEN] {
+    // Extended Matrix Effect: varstore=0x00 (NOSTORE/volatile), led_id=0x00, effect=0x08 (custom frame)
+    build_razer_report(
+        transaction_id,
+        0x0F,
+        0x02,
+        &[0x00, 0x00, 0x08, 0x00, 0x00, 0x00],
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_razer_custom_frame_report(
+    transaction_id: u8,
+    row: u8,
+    start_col: u8,
+    leds: &[Rgb],
+) -> [u8; RAZER_REPORT_LEN] {
+    let capped = &leds[..leds.len().min(RAZER_MAX_LEDS_PER_PACKET)];
+    let stop_col = start_col.saturating_add(capped.len().saturating_sub(1) as u8);
+    let mut args = [0u8; 80];
+    args[0] = 0x00; // varstore = volatile
+    args[1] = row;
+    args[2] = start_col;
+    args[3] = stop_col;
+    args[4] = 0x00;
+    for (i, px) in capped.iter().enumerate() {
+        let base = 5 + i * 3;
+        args[base] = px.r;
+        args[base + 1] = px.g;
+        args[base + 2] = px.b;
+    }
+    let data_len = 5 + capped.len() * 3;
+    build_razer_report(transaction_id, 0x0F, 0x03, &args[..data_len])
+}
+
+/// Build an AlienFX v6 65-byte direct-color packet for Alienware monitor zones.
+#[cfg(any(target_os = "windows", test))]
+fn build_alienfx_v6_color_packet(zone_mask: u8, color: Rgb) -> [u8; ALIENFX_REPORT_LEN] {
+    let mut pkt = [0u8; ALIENFX_REPORT_LEN];
+    pkt[0] = 0x03; // Report ID
+    pkt[1] = 0x27; // Set direct color
+    pkt[2] = zone_mask;
+    pkt[3] = color.r;
+    pkt[4] = color.g;
+    pkt[5] = color.b;
+    pkt
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
@@ -110,16 +238,19 @@ mod platform {
             return Vec::new();
         };
         let mut found = Vec::new();
-        let mut seen_pids = Vec::new();
+        let mut seen: Vec<(u16, u16)> = Vec::new();
         for dev in api.device_list() {
             let vid = dev.vendor_id();
             let pid = dev.product_id();
+            if seen.contains(&(vid, pid)) {
+                continue;
+            }
             if vid == ASUS_VID && ASUS_AURA_USB_PIDS.contains(&pid) {
                 let is_aura_iface = dev.usage_page() == 0xFF72 || dev.interface_number() == 2;
-                if !is_aura_iface || seen_pids.contains(&pid) {
+                if !is_aura_iface {
                     continue;
                 }
-                seen_pids.push(pid);
+                seen.push((vid, pid));
                 let product = dev
                     .product_string()
                     .filter(|s| !s.trim().is_empty())
@@ -127,14 +258,54 @@ mod platform {
                 found.push(DeviceInfo {
                     id: format!("asus:{vid:04x}:{pid:04x}"),
                     name: format!("{product} ({vid:04X}:{pid:04X})"),
+                    kind: DeviceKind::AsusAura,
                     vid,
                     pid,
                     default_led_count: 30,
                     is_dry_run: false,
                 });
+            } else if vid == RAZER_VID
+                && let Some(spec) = find_razer_spec(pid)
+            {
+                seen.push((vid, pid));
+                found.push(DeviceInfo {
+                    id: format!("razer:{vid:04x}:{pid:04x}"),
+                    name: format!("{} ({vid:04X}:{pid:04X})", spec.name),
+                    kind: DeviceKind::RazerChroma,
+                    vid,
+                    pid,
+                    default_led_count: spec.led_count,
+                    is_dry_run: false,
+                });
+            } else if vid == ALIENWARE_VID && ALIENWARE_MONITOR_PIDS.contains(&pid) {
+                seen.push((vid, pid));
+                let product = dev
+                    .product_string()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Alienware Monitor AlienFX");
+                found.push(DeviceInfo {
+                    id: format!("alienware:{vid:04x}:{pid:04x}"),
+                    name: format!("{product} ({vid:04X}:{pid:04X})"),
+                    kind: DeviceKind::AlienwareMonitor,
+                    vid,
+                    pid,
+                    default_led_count: 4,
+                    is_dry_run: false,
+                });
             }
         }
         found
+    }
+
+    pub fn open_device(info: &DeviceInfo) -> Result<Box<dyn RgbOutput>, CoreError> {
+        match info.kind {
+            DeviceKind::DryRun => Ok(Box::new(DryRunDevice::new(info.default_led_count))),
+            DeviceKind::AsusAura => Ok(Box::new(AsusAuraUsbDevice::open(info.vid, info.pid)?)),
+            DeviceKind::RazerChroma => Ok(Box::new(RazerUsbDevice::open(info.vid, info.pid)?)),
+            DeviceKind::AlienwareMonitor => {
+                Ok(Box::new(AlienwareMonitorDevice::open(info.vid, info.pid)?))
+            }
+        }
     }
 
     pub struct AsusAuraUsbDevice {
@@ -180,6 +351,7 @@ mod platform {
                 info: DeviceInfo {
                     id: format!("asus:{vid:04x}:{pid:04x}"),
                     name: format!("{product} ({vid:04X}:{pid:04X})"),
+                    kind: DeviceKind::AsusAura,
                     vid,
                     pid,
                     default_led_count: 30,
@@ -252,6 +424,144 @@ mod platform {
         }
         None
     }
+
+    pub struct RazerUsbDevice {
+        info: DeviceInfo,
+        device: HidDevice,
+        transaction_id: u8,
+        mode_initialized: bool,
+    }
+
+    impl RazerUsbDevice {
+        pub fn open(vid: u16, pid: u16) -> Result<Self, CoreError> {
+            let spec = find_razer_spec(pid)
+                .ok_or_else(|| CoreError::DeviceNotFound(format!("{vid:04X}:{pid:04X}")))?;
+            let api = HidApi::new().map_err(|e| CoreError::Hid(e.to_string()))?;
+
+            // Razer exposes several HID interfaces; find the one that accepts the 91-byte feature report
+            let mode_pkt = build_razer_custom_mode_report(spec.transaction_id);
+            let mut last_err = None;
+            for dev in api
+                .device_list()
+                .filter(|d| d.vendor_id() == vid && d.product_id() == pid)
+            {
+                match dev.open_device(&api) {
+                    Ok(opened) => {
+                        if opened.send_feature_report(&mode_pkt).is_ok() {
+                            crate::diag::info(&format!(
+                                "opened {} ({vid:04X}:{pid:04X}, iface {})",
+                                spec.name,
+                                dev.interface_number()
+                            ));
+                            return Ok(Self {
+                                info: DeviceInfo {
+                                    id: format!("razer:{vid:04x}:{pid:04x}"),
+                                    name: format!("{} ({vid:04X}:{pid:04X})", spec.name),
+                                    kind: DeviceKind::RazerChroma,
+                                    vid,
+                                    pid,
+                                    default_led_count: spec.led_count,
+                                    is_dry_run: false,
+                                },
+                                device: opened,
+                                transaction_id: spec.transaction_id,
+                                mode_initialized: true,
+                            });
+                        }
+                    }
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+            Err(CoreError::Hid(format!(
+                "could not open Razer control interface for {vid:04X}:{pid:04X}{}",
+                last_err.map(|e| format!(": {e}")).unwrap_or_default()
+            )))
+        }
+    }
+
+    impl RgbOutput for RazerUsbDevice {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn apply(&mut self, leds: &[Rgb]) -> Result<(), CoreError> {
+            if leds.is_empty() {
+                return Ok(());
+            }
+            if !self.mode_initialized {
+                let mode_pkt = build_razer_custom_mode_report(self.transaction_id);
+                self.device
+                    .send_feature_report(&mode_pkt)
+                    .map_err(|e| CoreError::Hid(format!("Razer mode init failed: {e}")))?;
+                self.mode_initialized = true;
+            }
+            let frame_pkt = build_razer_custom_frame_report(self.transaction_id, 0, 0, leds);
+            self.device
+                .send_feature_report(&frame_pkt)
+                .map_err(|e| CoreError::Hid(format!("Razer frame write failed: {e}")))?;
+            Ok(())
+        }
+    }
+
+    pub struct AlienwareMonitorDevice {
+        info: DeviceInfo,
+        device: HidDevice,
+    }
+
+    impl AlienwareMonitorDevice {
+        pub fn open(vid: u16, pid: u16) -> Result<Self, CoreError> {
+            let api = HidApi::new().map_err(|e| CoreError::Hid(e.to_string()))?;
+            let target = api
+                .device_list()
+                .find(|d| d.vendor_id() == vid && d.product_id() == pid)
+                .ok_or_else(|| CoreError::DeviceNotFound(format!("{vid:04X}:{pid:04X}")))?;
+            let product = target
+                .product_string()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Alienware Monitor AlienFX")
+                .to_owned();
+            let device = target
+                .open_device(&api)
+                .map_err(|e| CoreError::Hid(format!("failed to open {vid:04X}:{pid:04X}: {e}")))?;
+            crate::diag::info(&format!("opened {product} ({vid:04X}:{pid:04X})"));
+            Ok(Self {
+                info: DeviceInfo {
+                    id: format!("alienware:{vid:04x}:{pid:04x}"),
+                    name: format!("{product} ({vid:04X}:{pid:04X})"),
+                    kind: DeviceKind::AlienwareMonitor,
+                    vid,
+                    pid,
+                    default_led_count: 4,
+                    is_dry_run: false,
+                },
+                device,
+            })
+        }
+    }
+
+    impl RgbOutput for AlienwareMonitorDevice {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn apply(&mut self, leds: &[Rgb]) -> Result<(), CoreError> {
+            if leds.is_empty() {
+                return Ok(());
+            }
+            for (zone, px) in leds.iter().take(4).enumerate() {
+                let mask = 1u8 << zone;
+                let pkt = build_alienfx_v6_color_packet(mask, *px);
+                self.device
+                    .write(&pkt)
+                    .map(|_| ())
+                    .or_else(|_| self.device.send_feature_report(&pkt))
+                    .map_err(|e| {
+                        CoreError::Hid(format!("Alienware monitor write failed (zone {zone}): {e}"))
+                    })?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -264,7 +574,7 @@ mod platform {
     fn parse_hid_id(uevent: &str) -> Option<(u16, u16, String)> {
         let mut vid = None;
         let mut pid = None;
-        let mut name = "ASUS AURA LED Controller".to_owned();
+        let mut name = "USB HID RGB Device".to_owned();
         for line in uevent.lines() {
             if let Some(val) = line.strip_prefix("HID_ID=") {
                 let parts: Vec<&str> = val.split(':').collect();
@@ -300,17 +610,50 @@ mod platform {
             let Some((vid, pid, name)) = parse_hid_id(&uevent) else {
                 continue;
             };
-            if vid == ASUS_VID && ASUS_AURA_USB_PIDS.contains(&pid) && !seen.contains(&pid) {
-                seen.push(pid);
-                let dev_path = PathBuf::from("/dev").join(dev_name);
+            if seen.contains(&(vid, pid)) {
+                continue;
+            }
+            if vid == ASUS_VID && ASUS_AURA_USB_PIDS.contains(&pid) {
+                seen.push((vid, pid));
                 out.push((
-                    dev_path,
+                    PathBuf::from("/dev").join(dev_name),
                     DeviceInfo {
                         id: format!("asus:{vid:04x}:{pid:04x}"),
                         name: format!("{name} ({vid:04X}:{pid:04X})"),
+                        kind: DeviceKind::AsusAura,
                         vid,
                         pid,
                         default_led_count: 30,
+                        is_dry_run: false,
+                    },
+                ));
+            } else if vid == RAZER_VID
+                && let Some(spec) = find_razer_spec(pid)
+            {
+                seen.push((vid, pid));
+                out.push((
+                    PathBuf::from("/dev").join(dev_name),
+                    DeviceInfo {
+                        id: format!("razer:{vid:04x}:{pid:04x}"),
+                        name: format!("{} ({vid:04X}:{pid:04X})", spec.name),
+                        kind: DeviceKind::RazerChroma,
+                        vid,
+                        pid,
+                        default_led_count: spec.led_count,
+                        is_dry_run: false,
+                    },
+                ));
+            } else if vid == ALIENWARE_VID && ALIENWARE_MONITOR_PIDS.contains(&pid) {
+                seen.push((vid, pid));
+                out.push((
+                    PathBuf::from("/dev").join(dev_name),
+                    DeviceInfo {
+                        id: format!("alienware:{vid:04x}:{pid:04x}"),
+                        name: format!("{name} ({vid:04X}:{pid:04X})"),
+                        kind: DeviceKind::AlienwareMonitor,
+                        vid,
+                        pid,
+                        default_led_count: 4,
                         is_dry_run: false,
                     },
                 ));
@@ -321,6 +664,17 @@ mod platform {
 
     pub fn list_hid_devices() -> Vec<DeviceInfo> {
         scan_hidraw().into_iter().map(|(_, info)| info).collect()
+    }
+
+    pub fn open_device(info: &DeviceInfo) -> Result<Box<dyn RgbOutput>, CoreError> {
+        match info.kind {
+            DeviceKind::DryRun => Ok(Box::new(DryRunDevice::new(info.default_led_count))),
+            DeviceKind::AsusAura => Ok(Box::new(AsusAuraUsbDevice::open(info.vid, info.pid)?)),
+            DeviceKind::RazerChroma | DeviceKind::AlienwareMonitor => Err(CoreError::Hid(
+                "Razer/Alienware HID feature reports require Windows or hidraw ioctl backend"
+                    .to_owned(),
+            )),
+        }
     }
 
     pub struct AsusAuraUsbDevice {
@@ -406,6 +760,16 @@ mod platform {
         Vec::new()
     }
 
+    pub fn open_device(info: &DeviceInfo) -> Result<Box<dyn RgbOutput>, CoreError> {
+        if info.is_dry_run {
+            return Ok(Box::new(DryRunDevice::new(info.default_led_count)));
+        }
+        Err(CoreError::DeviceNotFound(format!(
+            "{:04X}:{:04X} (HID backend not implemented on this OS)",
+            info.vid, info.pid
+        )))
+    }
+
     pub struct AsusAuraUsbDevice {
         info: DeviceInfo,
     }
@@ -429,7 +793,7 @@ mod platform {
     }
 }
 
-pub use platform::{AsusAuraUsbDevice, list_hid_devices};
+pub use platform::{AsusAuraUsbDevice, list_hid_devices, open_device};
 
 /// Non-blocking background worker that owns an `RgbOutput` and always sends the
 /// latest LED frame without stalling the UI or script thread on USB HID I/O.
@@ -533,7 +897,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aura_packets_are_volatile_only_and_correctly_framed() {
+    fn aura_razer_and_alienfx_packets_are_correctly_framed() {
         let mode_pkt = build_direct_mode_packet(1);
         assert_eq!(mode_pkt[0], 0xEC);
         assert_eq!(mode_pkt[1], 0x35);
@@ -548,5 +912,28 @@ mod tests {
         assert_eq!(data_pkt[3], 0);
         assert_eq!(data_pkt[4], 2);
         assert_eq!(&data_pkt[5..11], &[10, 20, 30, 40, 50, 60]);
+
+        // Razer volatile custom frame packet + XOR CRC check
+        let razer_mode = build_razer_custom_mode_report(0x3F);
+        assert_eq!(razer_mode[0], 0x00);
+        assert_eq!(razer_mode[2], 0x3F);
+        assert_eq!(razer_mode[7], 0x0F);
+        assert_eq!(razer_mode[8], 0x02);
+        assert_eq!(razer_mode[9], 0x00); // volatile varstore
+
+        let razer_frame = build_razer_custom_frame_report(0x3F, 0, 0, &leds);
+        assert_eq!(razer_frame[7], 0x0F);
+        assert_eq!(razer_frame[8], 0x03);
+        assert_eq!(razer_frame[12], 1); // stop_col = 1 for 2 LEDs
+        assert_eq!(&razer_frame[14..20], &[10, 20, 30, 40, 50, 60]);
+        let expected_crc = razer_frame[3..89].iter().fold(0u8, |acc, &b| acc ^ b);
+        assert_eq!(razer_frame[89], expected_crc);
+
+        // AlienFX v6 monitor packet
+        let aw_pkt = build_alienfx_v6_color_packet(0x01, Rgb::new(255, 128, 0));
+        assert_eq!(aw_pkt[0], 0x03);
+        assert_eq!(aw_pkt[1], 0x27);
+        assert_eq!(aw_pkt[2], 0x01);
+        assert_eq!(&aw_pkt[3..6], &[255, 128, 0]);
     }
 }
