@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/klar-rgb-core",
+    "crates/klar-rgb-gui",
+    "crates/klar-rgb",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+klar-rgb-core = { path = "crates/klar-rgb-core" }
+klar-rgb-gui = { path = "crates/klar-rgb-gui" }
+thiserror = "2"
+rhai = { version = "1", features = ["sync", "no_closure"] }
+hidapi = { version = "2", default-features = false, features = ["windows-native"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "canvas", "tokio"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

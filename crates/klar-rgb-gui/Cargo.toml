@@ -1,0 +1,13 @@
+[package]
+name = "klar-rgb-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform iced GUI with live LED preview and script editor for Klar RGB"
+
+[dependencies]
+klar-rgb-core.workspace = true
+iced.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

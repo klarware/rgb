@@ -1,0 +1,16 @@
+[package]
+name = "klar-rgb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scriptable RGB lighting engine and safe user-space USB HID drivers for Klar RGB"
+
+[dependencies]
+thiserror.workspace = true
+rhai.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+hidapi.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

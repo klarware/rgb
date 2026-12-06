@@ -1,0 +1,12 @@
+[package]
+name = "klar-rgb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Klar RGB — lightweight, scriptable, zero-telemetry RGB controller"
+build = "build.rs"
+
+[dependencies]
+klar-rgb-core.workspace = true
+klar-rgb-gui.workspace = true
+clap.workspace = true
