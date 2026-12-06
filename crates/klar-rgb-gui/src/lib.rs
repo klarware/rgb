@@ -14,7 +14,7 @@ use iced::{
     Subscription, Task, Theme, mouse, time, window,
 };
 use klar_rgb_core::{
-    AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, LedStrip, Rgb, RgbOutput, ScriptRunner,
+    AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, LedStrip, Rgb, ScriptRunner,
     ensure_scripts_dir, list_hid_devices, list_scripts, open_device,
 };
 
@@ -41,7 +41,10 @@ pub struct GuiConfig {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Tick(u64),
+    Tick {
+        slot_idx: usize,
+        expected_gen: u64,
+    },
     CheckHotReload,
     SelectScript(PathBuf),
     NewScript,
@@ -59,169 +62,271 @@ enum Message {
     ExitApp,
 }
 
-struct GuiApp {
-    scripts_dir: PathBuf,
-    scripts: Vec<PathBuf>,
-    active_script: Option<PathBuf>,
-    active_mtime: Option<SystemTime>,
-    editor_content: text_editor::Content,
-    dirty: bool,
+struct DeviceSlot {
+    info: DeviceInfo,
+    worker: Option<AsyncRgbWorker>,
+    script_path: Option<PathBuf>,
+    script_mtime: Option<SystemTime>,
     runner: Option<ScriptRunner>,
     script_error: Option<String>,
-    devices: Vec<DeviceInfo>,
-    selected_device_idx: usize,
-    worker: AsyncRgbWorker,
     strip: LedStrip,
     preview: Vec<Rgb>,
     led_count: usize,
     last_interval: Option<Duration>,
     tick_gen: u64,
     playing: bool,
-    start_time: Instant,
-    status_msg: String,
 }
 
-impl GuiApp {
-    fn new(cfg: GuiConfig) -> (Self, Task<Message>) {
-        let led_count = cfg.led_count.clamp(1, 120);
-        let scripts = ensure_scripts_dir(&cfg.scripts_dir).unwrap_or_default();
-
-        let mut devices = vec![DeviceInfo {
-            id: "dry-run".to_owned(),
-            name: "Dry Run (Preview Only)".to_owned(),
-            kind: DeviceKind::DryRun,
-            vid: 0,
-            pid: 0,
-            default_led_count: led_count,
-            is_dry_run: true,
-        }];
-        devices.extend(list_hid_devices());
-
-        let (selected_device_idx, output, status_msg): (usize, Box<dyn RgbOutput>, String) =
-            if !cfg.dry_run && devices.len() > 1 {
-                let d = &devices[1];
-                match open_device(d) {
-                    Ok(dev) => (1, dev, format!("Connected: {}", d.name)),
-                    Err(e) => (
-                        0,
-                        Box::new(DryRunDevice::new(led_count)),
-                        format!("Dry Run (device open failed: {e})"),
-                    ),
-                }
-            } else {
+impl DeviceSlot {
+    fn new(info: DeviceInfo, led_count: usize, auto_connect: bool) -> (Self, Option<String>) {
+        let count = led_count.clamp(1, 120);
+        let (worker, playing, err_msg) = if auto_connect {
+            if info.is_dry_run {
                 (
-                    0,
-                    Box::new(DryRunDevice::new(led_count)),
-                    "Dry Run mode".to_owned(),
+                    Some(AsyncRgbWorker::spawn(Box::new(DryRunDevice::new(count)))),
+                    true,
+                    None,
                 )
-            };
+            } else {
+                match open_device(&info) {
+                    Ok(dev) => (Some(AsyncRgbWorker::spawn(dev)), true, None),
+                    Err(e) => (None, false, Some(format!("{}: {e}", info.name))),
+                }
+            }
+        } else {
+            (None, false, None)
+        };
 
-        let mut app = Self {
-            scripts_dir: cfg.scripts_dir,
-            scripts,
-            active_script: None,
-            active_mtime: None,
-            editor_content: text_editor::Content::new(),
-            dirty: false,
+        let slot = Self {
+            info,
+            worker,
+            script_path: None,
+            script_mtime: None,
             runner: None,
             script_error: None,
-            devices,
-            selected_device_idx,
-            worker: AsyncRgbWorker::spawn(output),
-            strip: LedStrip::new(led_count),
-            preview: vec![Rgb::BLACK; led_count],
-            led_count,
+            strip: LedStrip::new(count),
+            preview: vec![Rgb::BLACK; count],
+            led_count: count,
             last_interval: None,
             tick_gen: 0,
-            playing: true,
-            start_time: Instant::now(),
-            status_msg,
+            playing,
         };
-
-        let initial = cfg
-            .initial_script
-            .filter(|p| p.is_file())
-            .or_else(|| app.scripts.first().cloned());
-        let task = if let Some(path) = initial {
-            app.load_script_from_disk(path)
-        } else {
-            Task::none()
-        };
-        (app, task)
+        (slot, err_msg)
     }
 
-    fn title(&self) -> String {
-        match self
-            .active_script
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-        {
-            Some(name) if self.dirty => format!("*{name} — Klar RGB"),
-            Some(name) => format!("{name} — Klar RGB"),
-            None => "Klar RGB".to_owned(),
+    fn ensure_connected(&mut self) -> Result<(), String> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
+        if self.info.is_dry_run {
+            self.worker = Some(AsyncRgbWorker::spawn(Box::new(DryRunDevice::new(
+                self.led_count,
+            ))));
+            return Ok(());
+        }
+        match open_device(&self.info) {
+            Ok(dev) => {
+                self.worker = Some(AsyncRgbWorker::spawn(dev));
+                Ok(())
+            }
+            Err(e) => Err(format!("Open failed: {e}")),
         }
     }
 
-    fn load_script_from_disk(&mut self, path: PathBuf) -> Task<Message> {
-        match fs::read_to_string(&path) {
-            Ok(src) => {
-                self.active_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-                self.active_script = Some(path);
-                self.editor_content = text_editor::Content::with_text(&src);
-                self.dirty = false;
-                self.compile_source(&src)
-            }
-            Err(e) => {
-                self.script_error = Some(format!("Failed to read script: {e}"));
-                Task::none()
-            }
-        }
+    fn assign_script(&mut self, path: PathBuf, src: &str) {
+        self.script_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.script_path = Some(path);
+        self.compile_source(src);
     }
 
-    fn compile_source(&mut self, src: &str) -> Task<Message> {
+    fn compile_source(&mut self, src: &str) {
         match ScriptRunner::compile(src) {
             Ok(runner) => {
                 self.runner = Some(runner);
                 self.script_error = None;
                 self.tick_gen = self.tick_gen.wrapping_add(1);
-                self.run_tick_and_schedule()
             }
             Err(e) => {
                 self.script_error = Some(e.to_string());
-                Task::none()
             }
         }
     }
 
-    fn run_tick_and_schedule(&mut self) -> Task<Message> {
-        let Some(ref runner) = self.runner else {
+    fn script_label(&self) -> String {
+        self.script_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "none".to_owned())
+    }
+}
+
+struct GuiApp {
+    scripts_dir: PathBuf,
+    scripts: Vec<PathBuf>,
+    slots: Vec<DeviceSlot>,
+    selected_slot: usize,
+    editor_content: text_editor::Content,
+    dirty: bool,
+    start_time: Instant,
+    status_msg: String,
+    dry_run_only: bool,
+}
+
+impl GuiApp {
+    fn new(cfg: GuiConfig) -> (Self, Task<Message>) {
+        let scripts = ensure_scripts_dir(&cfg.scripts_dir).unwrap_or_default();
+        let hid_devices = list_hid_devices();
+
+        let mut slots = Vec::new();
+        let mut connect_errors = Vec::new();
+
+        // Always include Dry Run preview slot
+        let (dry_slot, _) = DeviceSlot::new(
+            DeviceInfo {
+                id: "dry-run".to_owned(),
+                name: "Dry Run (Preview)".to_owned(),
+                kind: DeviceKind::DryRun,
+                vid: 0,
+                pid: 0,
+                default_led_count: cfg.led_count.clamp(1, 120),
+                is_dry_run: true,
+            },
+            cfg.led_count,
+            cfg.dry_run || hid_devices.is_empty(),
+        );
+        slots.push(dry_slot);
+
+        // Add every detected HID device and connect them in parallel (unless --dry-run)
+        for dev in hid_devices {
+            let count = if dev.kind == DeviceKind::AsusAura {
+                cfg.led_count
+            } else {
+                dev.default_led_count
+            };
+            let (slot, err) = DeviceSlot::new(dev, count, !cfg.dry_run);
+            if let Some(e) = err {
+                connect_errors.push(e);
+            }
+            slots.push(slot);
+        }
+
+        let selected_slot = if !cfg.dry_run && slots.len() > 1 {
+            1
+        } else {
+            0
+        };
+        let connected_count = slots
+            .iter()
+            .filter(|s| !s.info.is_dry_run && s.worker.is_some())
+            .count();
+
+        let status_msg = if cfg.dry_run {
+            "Dry Run mode".to_owned()
+        } else if !connect_errors.is_empty() {
+            format!(
+                "Connected {connected_count} device(s) ({})",
+                connect_errors[0]
+            )
+        } else if connected_count > 0 {
+            format!("Running on {connected_count} device(s) simultaneously")
+        } else {
+            "No HID devices found — Dry Run".to_owned()
+        };
+
+        let mut app = Self {
+            scripts_dir: cfg.scripts_dir,
+            scripts,
+            slots,
+            selected_slot,
+            editor_content: text_editor::Content::new(),
+            dirty: false,
+            start_time: Instant::now(),
+            status_msg,
+            dry_run_only: cfg.dry_run,
+        };
+
+        let initial_script = cfg
+            .initial_script
+            .filter(|p| p.is_file())
+            .or_else(|| app.scripts.first().cloned());
+
+        let mut tasks = Vec::new();
+        if let Some(path) = initial_script
+            && let Ok(src) = fs::read_to_string(&path)
+        {
+            for idx in 0..app.slots.len() {
+                app.slots[idx].assign_script(path.clone(), &src);
+                if app.slots[idx].playing {
+                    tasks.push(app.run_slot_tick(idx));
+                }
+            }
+            app.editor_content = text_editor::Content::with_text(&src);
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    fn active_slot(&self) -> &DeviceSlot {
+        &self.slots[self.selected_slot]
+    }
+
+    fn title(&self) -> String {
+        let slot = self.active_slot();
+        let script = slot.script_label();
+        let star = if self.dirty { "*" } else { "" };
+        format!("{star}{script} ({}) — Klar RGB", slot.info.name)
+    }
+
+    fn load_editor_from_selected_slot(&mut self) {
+        self.dirty = false;
+        if let Some(ref path) = self.active_slot().script_path
+            && let Ok(src) = fs::read_to_string(path)
+        {
+            self.editor_content = text_editor::Content::with_text(&src);
+        } else {
+            self.editor_content = text_editor::Content::new();
+        }
+    }
+
+    fn run_slot_tick(&mut self, slot_idx: usize) -> Task<Message> {
+        let t = self.start_time.elapsed().as_secs_f64();
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
             return Task::none();
         };
-        let t = self.start_time.elapsed().as_secs_f64();
-        match runner.tick(t, &self.strip) {
+        let Some(ref runner) = slot.runner else {
+            return Task::none();
+        };
+        match runner.tick(t, &slot.strip) {
             Ok(next_delay) => {
-                self.last_interval = next_delay;
-                self.preview = self.strip.snapshot();
-                self.worker.send(self.preview.clone());
-                if let Some(err) = self.worker.last_error() {
-                    self.status_msg = format!("HID write error: {err}");
+                slot.last_interval = next_delay;
+                slot.preview = slot.strip.snapshot();
+                if let Some(ref worker) = slot.worker {
+                    worker.send(slot.preview.clone());
+                    if let Some(err) = worker.last_error()
+                        && slot_idx == self.selected_slot
+                    {
+                        self.status_msg = format!("HID error ({}): {err}", slot.info.name);
+                    }
                 }
-                if self.playing
+                if slot.playing
                     && let Some(delay) = next_delay
                 {
-                    let expected_gen = self.tick_gen;
+                    let expected_gen = slot.tick_gen;
                     return Task::perform(
                         async move {
                             tokio::time::sleep(delay).await;
                         },
-                        move |_| Message::Tick(expected_gen),
+                        move |_| Message::Tick {
+                            slot_idx,
+                            expected_gen,
+                        },
                     );
                 }
                 Task::none()
             }
             Err(e) => {
-                self.script_error = Some(e.to_string());
+                slot.script_error = Some(e.to_string());
                 Task::none()
             }
         }
@@ -229,87 +334,129 @@ impl GuiApp {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick(expected_gen) => {
-                if self.playing && expected_gen == self.tick_gen {
-                    return self.run_tick_and_schedule();
+            Message::Tick {
+                slot_idx,
+                expected_gen,
+            } => {
+                if let Some(slot) = self.slots.get(slot_idx)
+                    && slot.playing
+                    && slot.tick_gen == expected_gen
+                {
+                    return self.run_slot_tick(slot_idx);
                 }
             }
             Message::CheckHotReload => {
-                if !self.dirty
-                    && let Some(ref path) = self.active_script
-                    && let Ok(mtime) = fs::metadata(path).and_then(|m| m.modified())
-                    && self.active_mtime != Some(mtime)
-                {
-                    let p = path.clone();
-                    self.status_msg = "Hot-reloaded from disk".to_owned();
-                    return self.load_script_from_disk(p);
+                let mut tasks = Vec::new();
+                let mut reloaded_selected = false;
+                for idx in 0..self.slots.len() {
+                    if idx == self.selected_slot && self.dirty {
+                        continue;
+                    }
+                    let changed_path = self.slots[idx].script_path.as_ref().and_then(|path| {
+                        let mtime = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+                        if self.slots[idx].script_mtime != Some(mtime) {
+                            Some((path.clone(), mtime))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((path, mtime)) = changed_path
+                        && let Ok(src) = fs::read_to_string(&path)
+                    {
+                        self.slots[idx].script_mtime = Some(mtime);
+                        self.slots[idx].compile_source(&src);
+                        if self.slots[idx].playing {
+                            tasks.push(self.run_slot_tick(idx));
+                        }
+                        if idx == self.selected_slot {
+                            self.editor_content = text_editor::Content::with_text(&src);
+                            reloaded_selected = true;
+                        }
+                    }
                 }
+                if reloaded_selected {
+                    self.status_msg = "Hot-reloaded from disk".to_owned();
+                }
+                return Task::batch(tasks);
             }
-            Message::SelectScript(path) => {
-                self.status_msg = "Loaded script".to_owned();
-                return self.load_script_from_disk(path);
-            }
+            Message::SelectScript(path) => match fs::read_to_string(&path) {
+                Ok(src) => {
+                    let idx = self.selected_slot;
+                    self.slots[idx].assign_script(path, &src);
+                    self.editor_content = text_editor::Content::with_text(&src);
+                    self.dirty = false;
+                    self.status_msg = format!(
+                        "Assigned {} to {}",
+                        self.slots[idx].script_label(),
+                        self.slots[idx].info.name
+                    );
+                    if !self.slots[idx].playing {
+                        if let Err(e) = self.slots[idx].ensure_connected() {
+                            self.status_msg = e;
+                            return Task::none();
+                        }
+                        self.slots[idx].playing = true;
+                    }
+                    return self.run_slot_tick(idx);
+                }
+                Err(e) => {
+                    self.slots[self.selected_slot].script_error =
+                        Some(format!("Failed to read script: {e}"));
+                }
+            },
             Message::NewScript => {
-                let mut idx = 1usize;
+                let mut n = 1usize;
                 let path = loop {
-                    let candidate = self.scripts_dir.join(format!("custom_{idx}.rhai"));
+                    let candidate = self.scripts_dir.join(format!("custom_{n}.rhai"));
                     if !candidate.exists() {
                         break candidate;
                     }
-                    idx += 1;
+                    n += 1;
                 };
                 let template = "// Custom Klar RGB script\n// Return seconds until next tick (or 0.0 for static)\nfn tick(t, leds) {\n    let n = leds.len();\n    for i in 0..n {\n        leds.set_hsv(i, (t * 45.0 + i * 10.0) % 360.0, 1.0, 0.7);\n    }\n    1.0 / 30.0\n}\n";
                 if let Err(e) = fs::write(&path, template) {
                     self.status_msg = format!("Create failed: {e}");
                 } else {
                     self.scripts = list_scripts(&self.scripts_dir);
-                    self.status_msg = "Created new script".to_owned();
-                    return self.load_script_from_disk(path);
+                    return self.update(Message::SelectScript(path));
                 }
             }
             Message::RescanDevices => {
-                let current_id = self
-                    .devices
-                    .get(self.selected_device_idx)
-                    .map(|d| d.id.clone());
-                let mut devices = vec![DeviceInfo {
-                    id: "dry-run".to_owned(),
-                    name: "Dry Run (Preview Only)".to_owned(),
-                    kind: DeviceKind::DryRun,
-                    vid: 0,
-                    pid: 0,
-                    default_led_count: self.led_count,
-                    is_dry_run: true,
-                }];
-                devices.extend(list_hid_devices());
-                self.devices = devices;
-                self.selected_device_idx = current_id
-                    .and_then(|id| self.devices.iter().position(|d| d.id == id))
-                    .unwrap_or(0);
                 self.scripts = list_scripts(&self.scripts_dir);
-                self.status_msg = format!("Found {} HID device(s)", self.devices.len() - 1);
+                let existing_ids: Vec<String> =
+                    self.slots.iter().map(|s| s.info.id.clone()).collect();
+                let mut added = 0usize;
+                let mut tasks = Vec::new();
+                let default_script = self.scripts.first().cloned();
+                for dev in list_hid_devices() {
+                    if !existing_ids.contains(&dev.id) {
+                        let count = dev.default_led_count;
+                        let (mut slot, _) = DeviceSlot::new(dev, count, !self.dry_run_only);
+                        if let Some(ref p) = default_script
+                            && let Ok(src) = fs::read_to_string(p)
+                        {
+                            slot.assign_script(p.clone(), &src);
+                        }
+                        let idx = self.slots.len();
+                        let should_run = slot.playing;
+                        self.slots.push(slot);
+                        if should_run {
+                            tasks.push(self.run_slot_tick(idx));
+                        }
+                        added += 1;
+                    }
+                }
+                self.status_msg = format!(
+                    "{} HID device(s) total ({added} new)",
+                    self.slots.len().saturating_sub(1)
+                );
+                return Task::batch(tasks);
             }
             Message::SelectDevice(idx) => {
-                if let Some(dev) = self.devices.get(idx).cloned() {
-                    match open_device(&dev) {
-                        Ok(hid) => {
-                            self.selected_device_idx = idx;
-                            self.led_count = dev.default_led_count.clamp(1, 120);
-                            self.strip.resize(self.led_count);
-                            self.preview.resize(self.led_count, Rgb::BLACK);
-                            self.worker = AsyncRgbWorker::spawn(hid);
-                            self.status_msg = if dev.is_dry_run {
-                                "Switched to Dry Run".to_owned()
-                            } else {
-                                format!("Connected: {}", dev.name)
-                            };
-                            self.tick_gen = self.tick_gen.wrapping_add(1);
-                            return self.run_tick_and_schedule();
-                        }
-                        Err(e) => {
-                            self.status_msg = format!("Open failed: {e}");
-                        }
-                    }
+                if idx < self.slots.len() {
+                    self.selected_slot = idx;
+                    self.load_editor_from_selected_slot();
+                    self.status_msg = format!("Selected: {}", self.slots[idx].info.name);
                 }
             }
             Message::EditorAction(action) => {
@@ -321,42 +468,65 @@ impl GuiApp {
             }
             Message::SaveAndReload => {
                 let src = self.editor_content.text();
-                if let Some(ref path) = self.active_script {
-                    match fs::write(path, &src) {
-                        Ok(()) => {
-                            self.active_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-                            self.dirty = false;
-                            let task = self.compile_source(&src);
-                            if self.script_error.is_none() {
-                                self.status_msg = "Saved & reloaded".to_owned();
+                let active_path = self.slots[self.selected_slot].script_path.clone();
+                if let Some(ref path) = active_path {
+                    if let Err(e) = fs::write(path, &src) {
+                        self.status_msg = format!("Save failed: {e}");
+                        return Task::none();
+                    }
+                    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+                    self.dirty = false;
+
+                    // Reload this script on EVERY device currently using it!
+                    let mut tasks = Vec::new();
+                    for idx in 0..self.slots.len() {
+                        if self.slots[idx].script_path.as_ref() == Some(path) {
+                            self.slots[idx].script_mtime = mtime;
+                            self.slots[idx].compile_source(&src);
+                            if self.slots[idx].playing {
+                                tasks.push(self.run_slot_tick(idx));
                             }
-                            return task;
-                        }
-                        Err(e) => {
-                            self.status_msg = format!("Save failed: {e}");
                         }
                     }
+                    if self.slots[self.selected_slot].script_error.is_none() {
+                        self.status_msg = "Saved & reloaded".to_owned();
+                    }
+                    return Task::batch(tasks);
                 } else {
-                    return self.compile_source(&src);
+                    let idx = self.selected_slot;
+                    self.slots[idx].compile_source(&src);
+                    if self.slots[idx].playing {
+                        return self.run_slot_tick(idx);
+                    }
                 }
             }
             Message::TogglePlay => {
-                self.playing = !self.playing;
-                self.tick_gen = self.tick_gen.wrapping_add(1);
-                if self.playing {
-                    self.status_msg = "Running".to_owned();
-                    return self.run_tick_and_schedule();
+                let idx = self.selected_slot;
+                if self.slots[idx].playing {
+                    self.slots[idx].playing = false;
+                    self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                    self.status_msg = format!("Paused {}", self.slots[idx].info.name);
                 } else {
-                    self.status_msg = "Paused".to_owned();
+                    if let Err(e) = self.slots[idx].ensure_connected() {
+                        self.status_msg = e;
+                        return Task::none();
+                    }
+                    self.slots[idx].playing = true;
+                    self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                    self.status_msg = format!("Running {}", self.slots[idx].info.name);
+                    return self.run_slot_tick(idx);
                 }
             }
             Message::ChangeLedCount(delta) => {
-                let next = (self.led_count as isize + delta).clamp(1, 120) as usize;
-                self.led_count = next;
-                self.strip.resize(next);
-                self.preview.resize(next, Rgb::BLACK);
-                self.tick_gen = self.tick_gen.wrapping_add(1);
-                return self.run_tick_and_schedule();
+                let idx = self.selected_slot;
+                let next = (self.slots[idx].led_count as isize + delta).clamp(1, 120) as usize;
+                self.slots[idx].led_count = next;
+                self.slots[idx].strip.resize(next);
+                self.slots[idx].preview.resize(next, Rgb::BLACK);
+                self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                if self.slots[idx].playing {
+                    return self.run_slot_tick(idx);
+                }
             }
             Message::KeyEvent {
                 key,
@@ -423,13 +593,18 @@ impl GuiApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let play_label = if self.playing { "Pause" } else { "Play" };
-        let play_bg = if self.playing { BG_OK } else { BG_SELECTED };
-        let pace_label = match self.last_interval {
-            Some(d) if d.as_secs_f64() > 0.0 => {
-                format!("{:.0} FPS", (1.0 / d.as_secs_f64()).round())
+        let slot = self.active_slot();
+        let play_label = if slot.playing { "Pause" } else { "Play" };
+        let play_bg = if slot.playing { BG_OK } else { BG_SELECTED };
+        let pace_label = if !slot.playing {
+            "Paused".to_owned()
+        } else {
+            match slot.last_interval {
+                Some(d) if d.as_secs_f64() > 0.0 => {
+                    format!("{:.0} FPS", (1.0 / d.as_secs_f64()).round())
+                }
+                _ => "Static".to_owned(),
             }
-            _ => "Static".to_owned(),
         };
 
         let toolbar = container(
@@ -438,7 +613,7 @@ impl GuiApp {
                 toolbar_button("Save & Run (Ctrl+S)", BG_SELECTED, Message::SaveAndReload),
                 text("LEDs:").size(12).color(FG_MUTED),
                 toolbar_button("-", BG_CHROME, Message::ChangeLedCount(-1)),
-                text(format!("{}", self.led_count)).size(12).color(FG_TEXT),
+                text(format!("{}", slot.led_count)).size(12).color(FG_TEXT),
                 toolbar_button("+", BG_CHROME, Message::ChangeLedCount(1)),
                 text(format!("Pace: {pace_label}")).size(12).color(FG_MUTED),
                 horizontal_space(),
@@ -455,7 +630,7 @@ impl GuiApp {
 
         let preview_canvas = container(
             canvas::Canvas::new(LedPreviewCanvas {
-                leds: &self.preview,
+                leds: &slot.preview,
             })
             .width(Length::Fill)
             .height(Length::Fixed(72.0)),
@@ -466,7 +641,7 @@ impl GuiApp {
             ..container::Style::default()
         });
 
-        // Left sidebar: Devices + Scripts
+        // Left sidebar: Devices (each showing its own running script) + Scripts
         let mut sidebar_items: Vec<Element<'_, Message>> = Vec::new();
         sidebar_items.push(
             row![
@@ -477,10 +652,14 @@ impl GuiApp {
             .padding([4, 8])
             .into(),
         );
-        for (idx, dev) in self.devices.iter().enumerate() {
-            let active = idx == self.selected_device_idx;
-            sidebar_items.push(sidebar_button(
-                &dev.name,
+        for (idx, s) in self.slots.iter().enumerate() {
+            let active = idx == self.selected_slot;
+            let dot = if s.playing { "●" } else { "○" };
+            let sub = format!("{dot} {}", s.script_label());
+            sidebar_items.push(device_button(
+                &s.info.name,
+                &sub,
+                s.playing,
                 active,
                 Message::SelectDevice(idx),
             ));
@@ -489,7 +668,7 @@ impl GuiApp {
         sidebar_items.push(container(horizontal_rule(1)).padding([6, 8]).into());
         sidebar_items.push(
             row![
-                text("SCRIPTS").size(10).color(FG_MUTED),
+                text("SCRIPTS (for selected)").size(10).color(FG_MUTED),
                 horizontal_space(),
                 toolbar_button("+ New", BG_SIDEBAR, Message::NewScript),
             ]
@@ -497,7 +676,7 @@ impl GuiApp {
             .into(),
         );
         for path in &self.scripts {
-            let active = self.active_script.as_ref() == Some(path);
+            let active = slot.script_path.as_ref() == Some(path);
             let label = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -510,7 +689,7 @@ impl GuiApp {
         }
 
         let sidebar = container(scrollable(column(sidebar_items).spacing(2).padding([4, 4])))
-            .width(Length::Fixed(230.0))
+            .width(Length::Fixed(250.0))
             .height(Length::Fill)
             .style(|_theme| container::Style {
                 background: Some(Background::Color(BG_SIDEBAR)),
@@ -526,7 +705,7 @@ impl GuiApp {
 
         let mut right_col = column![editor].width(Length::Fill).height(Length::Fill);
 
-        if let Some(ref err) = self.script_error {
+        if let Some(ref err) = slot.script_error {
             let banner = container(text(err).size(12).color(FG_TEXT))
                 .width(Length::Fill)
                 .padding([6, 10])
@@ -541,16 +720,17 @@ impl GuiApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
+        let running_count = self.slots.iter().filter(|s| s.playing).count();
         let dir_str = self.scripts_dir.display().to_string();
         let status_bar = container(
             row![
                 text(format!("Scripts: {dir_str}")).size(11).color(FG_MUTED),
                 horizontal_space(),
-                text(if self.worker.info().is_dry_run {
-                    "Mode: Dry Run (no hardware writes)"
-                } else {
-                    "Mode: Live USB HID (background thread, volatile)"
-                })
+                text(format!(
+                    "Active: {running_count}/{} device(s)  |  Editing: {}",
+                    self.slots.len(),
+                    slot.info.name
+                ))
                 .size(11)
                 .color(FG_MUTED),
             ]
@@ -617,7 +797,6 @@ impl<'a> Program<Message> for LedPreviewCanvas<'a> {
             );
         }
 
-        // Subtle frame border
         frame.stroke(
             &Path::rectangle(
                 Point::new(8.0, 8.0),
@@ -656,6 +835,50 @@ fn toolbar_button<'a>(label: &'a str, bg_color: Color, msg: Message) -> Element<
         })
         .on_press(msg)
         .into()
+}
+
+fn device_button<'a>(
+    name: &str,
+    sub: &str,
+    playing: bool,
+    active: bool,
+    msg: Message,
+) -> Element<'a, Message> {
+    let sub_color = if playing {
+        Color::from_rgb(0.45, 0.85, 0.58)
+    } else {
+        FG_MUTED
+    };
+    button(
+        column![
+            text(name.to_owned()).size(12).color(FG_TEXT),
+            text(sub.to_owned()).size(10).color(sub_color),
+        ]
+        .spacing(1),
+    )
+    .width(Length::Fill)
+    .padding([5, 10])
+    .style(move |_theme, status| {
+        let bg = if active {
+            BG_SELECTED
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                _ => Color::TRANSPARENT,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: FG_TEXT,
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(msg)
+    .into()
 }
 
 fn sidebar_button<'a>(label: &str, active: bool, msg: Message) -> Element<'a, Message> {
@@ -715,7 +938,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn gui_seeds_starter_scripts_and_ticks_in_dry_run() {
+    fn gui_seeds_starter_scripts_and_ticks_multiple_slots_independently() {
         let dir = TempDir::new().unwrap();
         let (mut app, _task) = GuiApp::new(GuiConfig {
             scripts_dir: dir.path().to_path_buf(),
@@ -724,9 +947,12 @@ mod tests {
             led_count: 10,
         });
         assert!(!app.scripts.is_empty());
-        assert!(app.script_error.is_none());
-        let expected_gen = app.tick_gen;
-        let _ = app.update(Message::Tick(expected_gen));
-        assert_eq!(app.preview.len(), 10);
+        assert!(app.active_slot().script_error.is_none());
+        let expected_gen = app.active_slot().tick_gen;
+        let _ = app.update(Message::Tick {
+            slot_idx: 0,
+            expected_gen,
+        });
+        assert_eq!(app.active_slot().preview.len(), 10);
     }
 }
