@@ -33,7 +33,12 @@ const RAZER_SPECS: &[RazerDeviceSpec] = &[
 
 /// Known Alienware / Dell Monitor AlienFX USB HID Product IDs (Vendor ID `0x187C`).
 pub const ALIENWARE_VID: u16 = 0x187C;
-const ALIENWARE_MONITOR_PIDS: &[u16] = &[0x1015, 0x0550, 0x0551, 0x1001, 0x1002, 0x1008, 0x1010];
+const ALIENWARE_MONITOR_PIDS: &[u16] = &[
+    0x1015, // AW2725QF
+    0x100E, // AW3423DWF
+    0x1013, // AW3225QF
+    0x0550, 0x0551, 0x1001, 0x1002, 0x1008, 0x1010,
+];
 
 const AURA_REPORT_ID: u8 = 0xEC;
 #[cfg(target_os = "windows")]
@@ -139,13 +144,14 @@ fn build_direct_rgb_packet(
     chunk: &[Rgb],
     is_last: bool,
 ) -> [u8; AURA_PACKET_LEN] {
+    let capped = &chunk[..chunk.len().min(AURA_MAX_LEDS_PER_PACKET)];
     let mut pkt = [0u8; AURA_PACKET_LEN];
     pkt[0] = AURA_REPORT_ID;
     pkt[1] = AURA_CMD_DIRECT_SET;
     pkt[2] = if is_last { 0x80 | channel } else { channel };
     pkt[3] = offset as u8;
-    pkt[4] = chunk.len() as u8;
-    for (i, px) in chunk.iter().enumerate() {
+    pkt[4] = capped.len() as u8;
+    for (i, px) in capped.iter().enumerate() {
         let base = 5 + i * 3;
         pkt[base] = px.r;
         pkt[base + 1] = px.g;
@@ -250,17 +256,17 @@ fn build_alienfx_v9_color_packet(
     pkt
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 const ALIENFX_V9_OEM_KEY_AW2725QF: &[u8] = &[
     0x1D, 0xC6, 0x32, 0x5A, 0x3F, 0xD1, 0x85, 0xCD, 0x57, 0x1A, 0xED, 0xB8, 0x62,
 ];
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 const ALIENFX_V9_OEM_KEY_AW3423DWF: &[u8] = &[
     0xF5, 0x3F, 0xC1, 0x39, 0x44, 0x3A, 0x31, 0x79, 0x0D, 0xB1, 0x82, 0x76,
 ];
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn generate_alienfx_v9_key(oem_key: &[u8], response: &[u8]) -> [u8; 8] {
     let mut syn_key = [0u8; 8];
     let mut sk_idx = 0usize;
@@ -754,7 +760,7 @@ mod platform {
         }
     }
 
-    fn alienware_monitor_name<'a>(pid: u16, product: Option<&'a str>) -> &'a str {
+    fn alienware_monitor_name(pid: u16, product: Option<&str>) -> &str {
         match pid {
             0x1015 => "Alienware AW2725QF",
             0x100E => "Alienware AW3423DWF",
@@ -864,9 +870,15 @@ mod platform {
                 h.get_input_report(&mut resp)
                     .map_err(|e| CoreError::Hid(format!("[v9_challenge] {e}")))?;
             } else {
-                self.device
+                let n = self
+                    .device
                     .read_timeout(&mut resp, 250)
                     .map_err(|e| CoreError::Hid(format!("[v9_challenge] read failed: {e}")))?;
+                if n < 17 {
+                    return Err(CoreError::Hid(format!(
+                        "[v9_challenge] short read ({n} bytes, expected >= 17)"
+                    )));
+                }
             }
 
             let key = generate_alienfx_v9_key(oem_key, &resp[1..17]);
@@ -1066,7 +1078,7 @@ mod platform {
                         kind: DeviceKind::AlienwareMonitor,
                         vid,
                         pid,
-                        default_led_count: 4,
+                        default_led_count: 3,
                         is_dry_run: false,
                     },
                 ));
@@ -1252,10 +1264,11 @@ impl AsyncRgbWorker {
                             Err(_) => return,
                         };
                     }
-                    if guard.shutdown {
+                    let frame = guard.pending_frame.take();
+                    if frame.is_none() && guard.shutdown {
                         break;
                     }
-                    guard.pending_frame.take()
+                    frame
                 };
                 if let Some(leds) = frame {
                     let res = output.apply(&leds);
@@ -1397,5 +1410,98 @@ mod tests {
         assert_eq!(&aw4_pkt[3..6], &[10, 20, 30]);
         assert_eq!(aw4_pkt[7], 1);
         assert_eq!(aw4_pkt[8], 2);
+    }
+
+    #[test]
+    fn alienfx_v9_key_generation_handles_odd_even_parity_and_short_response() {
+        // Odd parity: response[0]=0x01 (1 bit), response[15]=0x00 -> popcount=1 (odd)
+        let odd_resp: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+            0x02, 0x00,
+        ];
+        let k_aw27_odd = generate_alienfx_v9_key(ALIENFX_V9_OEM_KEY_AW2725QF, &odd_resp);
+        let k_aw34_odd = generate_alienfx_v9_key(ALIENFX_V9_OEM_KEY_AW3423DWF, &odd_resp);
+        assert_ne!(k_aw27_odd, k_aw34_odd);
+        assert_ne!(k_aw27_odd, [0u8; 8]);
+
+        // Even parity: response[0]=0x03 (2 bits), response[15]=0x00 -> popcount=2 (even)
+        let mut even_resp = odd_resp;
+        even_resp[0] = 0x03;
+        let k_aw27_even = generate_alienfx_v9_key(ALIENFX_V9_OEM_KEY_AW2725QF, &even_resp);
+        assert_ne!(k_aw27_odd, k_aw27_even);
+
+        // Short response (< 16 bytes) must not panic
+        let short_key = generate_alienfx_v9_key(ALIENFX_V9_OEM_KEY_AW2725QF, &[0xAA; 4]);
+        assert_ne!(short_key, [0u8; 8]);
+    }
+
+    #[test]
+    fn async_rgb_worker_delivers_frames_and_surfaces_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct MockOutput {
+            info: DeviceInfo,
+            received: Arc<Mutex<Vec<Vec<Rgb>>>>,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl RgbOutput for MockOutput {
+            fn info(&self) -> &DeviceInfo {
+                &self.info
+            }
+            fn apply(&mut self, leds: &[Rgb]) -> Result<(), CoreError> {
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(CoreError::Hid("simulated disconnect".to_owned()));
+                }
+                self.received.lock().unwrap().push(leds.to_vec());
+                Ok(())
+            }
+        }
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let mock = MockOutput {
+            info: DeviceInfo {
+                id: "mock:0000:0001".to_owned(),
+                name: "Mock RGB".to_owned(),
+                kind: DeviceKind::DryRun,
+                vid: 0,
+                pid: 1,
+                default_led_count: 2,
+                is_dry_run: true,
+            },
+            received: Arc::clone(&received),
+            fail: Arc::clone(&fail),
+        };
+
+        let worker = AsyncRgbWorker::spawn(Box::new(mock));
+        worker.send(vec![Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)]);
+        for _ in 0..50 {
+            if !received.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            received.lock().unwrap().last().unwrap(),
+            &vec![Rgb::new(10, 20, 30), Rgb::new(40, 50, 60)]
+        );
+        assert!(worker.last_error().is_none());
+
+        fail.store(true, Ordering::Relaxed);
+        worker.send(vec![Rgb::BLACK; 2]);
+        for _ in 0..50 {
+            if worker.last_error().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            worker
+                .last_error()
+                .unwrap_or_default()
+                .contains("simulated disconnect")
+        );
     }
 }

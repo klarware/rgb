@@ -42,9 +42,10 @@ pub fn encode_script_path(scripts_dir: &Path, script_path: &Path) -> String {
 }
 
 /// Resolve a saved script reference back to an existing file path.
+/// Bare filenames are resolved strictly inside `scripts_dir` so CWD files cannot hijack them.
 pub fn resolve_script_path(scripts_dir: &Path, saved: &str) -> Option<PathBuf> {
     let direct = PathBuf::from(saved);
-    if direct.is_file() {
+    if direct.is_absolute() && direct.is_file() {
         return Some(direct);
     }
     let in_dir = scripts_dir.join(saved);
@@ -125,5 +126,18 @@ mod tests {
         state.save(&state_path).expect("save");
         let loaded = AppState::load(&state_path);
         assert_eq!(loaded, state);
+    }
+
+    #[test]
+    fn app_state_recovers_from_missing_and_malformed_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does_not_exist.json");
+        assert_eq!(AppState::load(&missing), AppState::default());
+
+        let corrupt = dir.path().join("corrupt.json");
+        fs::write(&corrupt, "{ not valid json !!!").expect("write");
+        assert_eq!(AppState::load(&corrupt), AppState::default());
+
+        assert_eq!(resolve_script_path(dir.path(), "nonexistent.rhai"), None);
     }
 }

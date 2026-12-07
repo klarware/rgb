@@ -181,7 +181,11 @@ impl GuiApp {
         let scripts = ensure_scripts_dir(&cfg.scripts_dir).unwrap_or_default();
         let state_path = default_state_path(&cfg.scripts_dir);
         let persisted = AppState::load(&state_path);
-        let hid_devices = list_hid_devices();
+        let hid_devices = if cfg.dry_run {
+            Vec::new()
+        } else {
+            list_hid_devices()
+        };
 
         let mut slots = Vec::new();
         let mut connect_errors = Vec::new();
@@ -425,6 +429,11 @@ impl GuiApp {
                 }
                 if reloaded_selected {
                     self.status_msg = "Hot-reloaded from disk".to_owned();
+                } else if let Some(ref worker) = self.active_slot().worker
+                    && let Some(err) = worker.last_error()
+                {
+                    self.status_msg =
+                        format!("HID error ({}): {err}", self.active_slot().info.name);
                 }
                 return Task::batch(tasks);
             }
@@ -474,6 +483,10 @@ impl GuiApp {
             }
             Message::RescanDevices => {
                 self.scripts = list_scripts(&self.scripts_dir);
+                if self.dry_run_only {
+                    self.status_msg = "Dry Run mode (hardware scan disabled)".to_owned();
+                    return Task::none();
+                }
                 let existing_ids: Vec<String> =
                     self.slots.iter().map(|s| s.info.id.clone()).collect();
                 let mut added = 0usize;
@@ -1018,5 +1031,39 @@ mod tests {
             expected_gen,
         });
         assert_eq!(app.active_slot().preview.len(), 10);
+    }
+
+    #[test]
+    fn gui_persists_and_restores_script_led_count_and_play_state() {
+        let dir = TempDir::new().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+
+        // Session 1: change script, LED count, and pause
+        let chosen_script = {
+            let (mut app, _task) = GuiApp::new(GuiConfig {
+                scripts_dir: scripts_dir.clone(),
+                initial_script: None,
+                dry_run: true,
+                led_count: 10,
+            });
+            let target = app.scripts.last().unwrap().clone();
+            let _ = app.update(Message::SelectScript(target.clone()));
+            let _ = app.update(Message::ChangeLedCount(7)); // 10 -> 17
+            let _ = app.update(Message::TogglePlay); // true -> false
+            assert!(!app.active_slot().playing);
+            assert_eq!(app.active_slot().led_count, 17);
+            target
+        };
+
+        // Session 2: reopen and verify restoration from state.json
+        let (app2, _task2) = GuiApp::new(GuiConfig {
+            scripts_dir,
+            initial_script: None,
+            dry_run: true,
+            led_count: 10,
+        });
+        assert_eq!(app2.active_slot().script_path, Some(chosen_script));
+        assert_eq!(app2.active_slot().led_count, 17);
+        assert!(!app2.active_slot().playing);
     }
 }

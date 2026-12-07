@@ -185,9 +185,13 @@ impl ScriptRunner {
 
 fn build_engine() -> Engine {
     let mut engine = Engine::new();
-    // Guard against accidental infinite loops freezing the app
+    // Guard against accidental infinite loops, stack overflow, or OOM freezing/crashing the app
     engine.set_max_operations(250_000);
     engine.set_max_expr_depths(64, 64);
+    engine.set_max_call_levels(32);
+    engine.set_max_string_size(64 * 1024);
+    engine.set_max_array_size(4096);
+    engine.set_max_map_size(1024);
 
     engine.register_type_with_name::<LedStrip>("LedStrip");
     engine.register_fn("len", |s: &mut LedStrip| s.len() as i64);
@@ -286,5 +290,49 @@ mod tests {
             bad.tick(0.0, &strip),
             Err(CoreError::ScriptRuntime(_))
         ));
+
+        // Exponential string growth must be caught before OOM
+        let oom = ScriptRunner::compile(
+            r#"fn tick(t, leds) { let s = "aaaaaaaaaaaaaaaa"; for i in 0..20 { s += s; } }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            oom.tick(0.0, &strip),
+            Err(CoreError::ScriptRuntime(_))
+        ));
+    }
+
+    #[test]
+    fn all_starter_scripts_compile_and_tick_cleanly() {
+        let strip_small = LedStrip::new(3);
+        let strip_large = LedStrip::new(30);
+        for (name, src) in STARTER_SCRIPTS {
+            let runner = ScriptRunner::compile(src)
+                .unwrap_or_else(|e| panic!("starter script {name} failed to compile: {e}"));
+            runner
+                .tick(0.5, &strip_small)
+                .unwrap_or_else(|e| panic!("starter script {name} failed on 3 LEDs: {e}"));
+            runner
+                .tick(1.25, &strip_large)
+                .unwrap_or_else(|e| panic!("starter script {name} failed on 30 LEDs: {e}"));
+        }
+    }
+
+    #[test]
+    fn hsv_to_rgb_and_led_strip_bounds_and_resize() {
+        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), Rgb::new(255, 0, 0));
+        assert_eq!(hsv_to_rgb(120.0, 1.0, 1.0), Rgb::new(0, 255, 0));
+        assert_eq!(hsv_to_rgb(240.0, 1.0, 1.0), Rgb::new(0, 0, 255));
+        assert_eq!(hsv_to_rgb(-120.0, 1.0, 1.0), Rgb::new(0, 0, 255));
+        assert_eq!(hsv_to_rgb(0.0, 0.0, 0.5), Rgb::new(128, 128, 128));
+
+        let strip = LedStrip::new(2);
+        strip.set(0, 1, 2, 3);
+        strip.set(99, 9, 9, 9); // out-of-bounds is safely ignored
+        assert_eq!(strip.snapshot(), vec![Rgb::new(1, 2, 3), Rgb::BLACK]);
+        strip.resize(4);
+        assert_eq!(strip.len(), 4);
+        assert_eq!(strip.snapshot()[0], Rgb::new(1, 2, 3));
+        assert_eq!(strip.snapshot()[3], Rgb::BLACK);
     }
 }
