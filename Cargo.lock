@@ -1441,6 +1441,7 @@ dependencies = [
  "klar-rgb-core",
  "tempfile",
  "tokio",
+ "windows",
 ]
 
 [[package]]
