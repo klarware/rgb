@@ -14,8 +14,9 @@ use iced::{
     Subscription, Task, Theme, mouse, time, window,
 };
 use klar_rgb_core::{
-    AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, LedStrip, Rgb, ScriptRunner,
-    ensure_scripts_dir, list_hid_devices, list_scripts, open_device,
+    AppState, AsyncRgbWorker, DeviceInfo, DeviceKind, DeviceState, DryRunDevice, LedStrip, Rgb,
+    ScriptRunner, default_state_path, encode_script_path, ensure_scripts_dir, list_hid_devices,
+    list_scripts, open_device, resolve_script_path,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-rgb-64.rgba");
@@ -163,6 +164,8 @@ impl DeviceSlot {
 
 struct GuiApp {
     scripts_dir: PathBuf,
+    state_path: PathBuf,
+    persisted: AppState,
     scripts: Vec<PathBuf>,
     slots: Vec<DeviceSlot>,
     selected_slot: usize,
@@ -176,12 +179,21 @@ struct GuiApp {
 impl GuiApp {
     fn new(cfg: GuiConfig) -> (Self, Task<Message>) {
         let scripts = ensure_scripts_dir(&cfg.scripts_dir).unwrap_or_default();
+        let state_path = default_state_path(&cfg.scripts_dir);
+        let persisted = AppState::load(&state_path);
         let hid_devices = list_hid_devices();
 
         let mut slots = Vec::new();
         let mut connect_errors = Vec::new();
 
         // Always include Dry Run preview slot
+        let dry_saved = persisted.devices.get("dry-run");
+        let dry_leds = dry_saved.and_then(|d| d.led_count).unwrap_or(cfg.led_count);
+        let dry_auto = if cfg.dry_run || hid_devices.is_empty() {
+            dry_saved.and_then(|d| d.playing).unwrap_or(true)
+        } else {
+            dry_saved.and_then(|d| d.playing).unwrap_or(false)
+        };
         let (dry_slot, _) = DeviceSlot::new(
             DeviceInfo {
                 id: "dry-run".to_owned(),
@@ -192,29 +204,36 @@ impl GuiApp {
                 default_led_count: cfg.led_count.clamp(1, 120),
                 is_dry_run: true,
             },
-            cfg.led_count,
-            cfg.dry_run || hid_devices.is_empty(),
+            dry_leds,
+            dry_auto,
         );
         slots.push(dry_slot);
 
-        // Add every detected HID device and connect them in parallel (unless --dry-run)
+        // Add every detected HID device and connect them in parallel (unless --dry-run or saved paused)
         for dev in hid_devices {
-            let count = if dev.kind == DeviceKind::AsusAura {
+            let saved = persisted.devices.get(&dev.id);
+            let default_count = if dev.kind == DeviceKind::AsusAura {
                 cfg.led_count
             } else {
                 dev.default_led_count
             };
-            let (slot, err) = DeviceSlot::new(dev, count, !cfg.dry_run);
+            let count = saved.and_then(|d| d.led_count).unwrap_or(default_count);
+            let auto_play = !cfg.dry_run && saved.and_then(|d| d.playing).unwrap_or(true);
+            let (slot, err) = DeviceSlot::new(dev, count, auto_play);
             if let Some(e) = err {
                 connect_errors.push(e);
             }
             slots.push(slot);
         }
 
-        let selected_slot = if !cfg.dry_run && slots.len() > 1 {
-            1
-        } else {
+        let selected_slot = if cfg.dry_run {
             0
+        } else {
+            persisted
+                .selected_device_id
+                .as_deref()
+                .and_then(|id| slots.iter().position(|s| s.info.id == id))
+                .unwrap_or(if slots.len() > 1 { 1 } else { 0 })
         };
         let connected_count = slots
             .iter()
@@ -236,6 +255,8 @@ impl GuiApp {
 
         let mut app = Self {
             scripts_dir: cfg.scripts_dir,
+            state_path,
+            persisted,
             scripts,
             slots,
             selected_slot,
@@ -246,25 +267,53 @@ impl GuiApp {
             dry_run_only: cfg.dry_run,
         };
 
-        let initial_script = cfg
-            .initial_script
-            .filter(|p| p.is_file())
-            .or_else(|| app.scripts.first().cloned());
+        let cli_script = cfg.initial_script.filter(|p| p.is_file());
+        let fallback_script = app.scripts.first().cloned();
 
         let mut tasks = Vec::new();
-        if let Some(path) = initial_script
-            && let Ok(src) = fs::read_to_string(&path)
-        {
-            for idx in 0..app.slots.len() {
-                app.slots[idx].assign_script(path.clone(), &src);
+        for idx in 0..app.slots.len() {
+            let saved_script = app
+                .persisted
+                .devices
+                .get(&app.slots[idx].info.id)
+                .and_then(|d| d.script.as_deref())
+                .and_then(|s| resolve_script_path(&app.scripts_dir, s));
+            let path = cli_script
+                .clone()
+                .or(saved_script)
+                .or_else(|| fallback_script.clone());
+            if let Some(path) = path
+                && let Ok(src) = fs::read_to_string(&path)
+            {
+                app.slots[idx].assign_script(path, &src);
                 if app.slots[idx].playing {
                     tasks.push(app.run_slot_tick(idx));
                 }
             }
-            app.editor_content = text_editor::Content::with_text(&src);
         }
+        app.load_editor_from_selected_slot();
 
         (app, Task::batch(tasks))
+    }
+
+    fn save_state(&mut self) {
+        self.persisted.selected_device_id = Some(self.slots[self.selected_slot].info.id.clone());
+        for slot in &self.slots {
+            self.persisted.devices.insert(
+                slot.info.id.clone(),
+                DeviceState {
+                    script: slot
+                        .script_path
+                        .as_deref()
+                        .map(|p| encode_script_path(&self.scripts_dir, p)),
+                    led_count: Some(slot.led_count),
+                    playing: Some(slot.playing),
+                },
+            );
+        }
+        if let Err(e) = self.persisted.save(&self.state_path) {
+            klar_rgb_core::diag::error(&format!("Failed to save state: {e}"));
+        }
     }
 
     fn active_slot(&self) -> &DeviceSlot {
@@ -393,10 +442,12 @@ impl GuiApp {
                     if !self.slots[idx].playing {
                         if let Err(e) = self.slots[idx].ensure_connected() {
                             self.status_msg = e;
+                            self.save_state();
                             return Task::none();
                         }
                         self.slots[idx].playing = true;
                     }
+                    self.save_state();
                     return self.run_slot_tick(idx);
                 }
                 Err(e) => {
@@ -430,9 +481,18 @@ impl GuiApp {
                 let default_script = self.scripts.first().cloned();
                 for dev in list_hid_devices() {
                     if !existing_ids.contains(&dev.id) {
-                        let count = dev.default_led_count;
-                        let (mut slot, _) = DeviceSlot::new(dev, count, !self.dry_run_only);
-                        if let Some(ref p) = default_script
+                        let saved = self.persisted.devices.get(&dev.id);
+                        let count = saved
+                            .and_then(|d| d.led_count)
+                            .unwrap_or(dev.default_led_count);
+                        let auto_play =
+                            !self.dry_run_only && saved.and_then(|d| d.playing).unwrap_or(true);
+                        let script_path = saved
+                            .and_then(|d| d.script.as_deref())
+                            .and_then(|s| resolve_script_path(&self.scripts_dir, s))
+                            .or_else(|| default_script.clone());
+                        let (mut slot, _) = DeviceSlot::new(dev, count, auto_play);
+                        if let Some(ref p) = script_path
                             && let Ok(src) = fs::read_to_string(p)
                         {
                             slot.assign_script(p.clone(), &src);
@@ -457,6 +517,7 @@ impl GuiApp {
                     self.selected_slot = idx;
                     self.load_editor_from_selected_slot();
                     self.status_msg = format!("Selected: {}", self.slots[idx].info.name);
+                    self.save_state();
                 }
             }
             Message::EditorAction(action) => {
@@ -506,6 +567,7 @@ impl GuiApp {
                     self.slots[idx].playing = false;
                     self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
                     self.status_msg = format!("Paused {}", self.slots[idx].info.name);
+                    self.save_state();
                 } else {
                     if let Err(e) = self.slots[idx].ensure_connected() {
                         self.status_msg = e;
@@ -514,6 +576,7 @@ impl GuiApp {
                     self.slots[idx].playing = true;
                     self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
                     self.status_msg = format!("Running {}", self.slots[idx].info.name);
+                    self.save_state();
                     return self.run_slot_tick(idx);
                 }
             }
@@ -524,6 +587,7 @@ impl GuiApp {
                 self.slots[idx].strip.resize(next);
                 self.slots[idx].preview.resize(next, Rgb::BLACK);
                 self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                self.save_state();
                 if self.slots[idx].playing {
                     return self.run_slot_tick(idx);
                 }

@@ -3,6 +3,7 @@ pub mod diag;
 pub mod error;
 pub mod led;
 pub mod script;
+pub mod state;
 
 pub use device::{
     AsusAuraUsbDevice, AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, RgbOutput,
@@ -13,4 +14,7 @@ pub use led::{LedStrip, Rgb, hsv_to_rgb};
 pub use script::{
     DEFAULT_TICK_INTERVAL, STARTER_SCRIPTS, ScriptRunner, default_scripts_dir, ensure_scripts_dir,
     list_scripts,
+};
+pub use state::{
+    AppState, DeviceState, default_state_path, encode_script_path, resolve_script_path,
 };
