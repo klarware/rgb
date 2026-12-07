@@ -40,11 +40,11 @@ pub fn init(log_path: impl AsRef<Path>) -> std::io::Result<()> {
 }
 
 pub fn info(msg: &str) {
-    write_entry("INFO", msg);
+    write_entry("INFO", msg, false);
 }
 
 pub fn error(msg: &str) {
-    write_entry("ERROR", msg);
+    write_entry("ERROR", msg, false);
 }
 
 fn rotate_if_large(path: &Path) {
@@ -57,23 +57,31 @@ fn rotate_if_large(path: &Path) {
     }
 }
 
-fn write_entry(level: &str, msg: &str) {
+fn write_entry(level: &str, msg: &str, non_blocking: bool) {
     let Some(lock) = LOGGER.get() else {
         return;
     };
-    let Ok(state) = lock.try_lock() else {
+    let guard = if non_blocking {
+        lock.try_lock().ok()
+    } else {
+        lock.lock().ok()
+    };
+    let Some(state) = guard else {
         return;
     };
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let local = crate::schedule::local_time_hm()
+        .map(|(h, m)| format!(" {h:02}:{m:02}"))
+        .unwrap_or_default();
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&state.path)
     {
-        let _ = writeln!(file, "[{ts}] [{level}] {msg}");
+        let _ = writeln!(file, "[{ts}{local}] [{level}] {msg}");
         let _ = file.flush();
     }
 }
@@ -93,7 +101,7 @@ fn install_panic_hook() {
                 .copied()
                 .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("<non-string panic>");
-            write_entry("PANIC", &format!("{loc}: {payload}"));
+            write_entry("PANIC", &format!("{loc}: {payload}"), true);
             prev(info);
         }));
     });

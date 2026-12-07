@@ -64,6 +64,11 @@ impl ProfileScheduler {
         Self { last_effective }
     }
 
+    /// Currently seeded effective rule (for diagnostic logging).
+    pub fn effective(&self) -> Option<&ScheduleEntry> {
+        self.last_effective.as_ref()
+    }
+
     /// Re-seed after the user edits the schedule list.
     pub fn resync(&mut self, schedules: &[ScheduleEntry], now: Option<(u8, u8)>) {
         self.last_effective = now.and_then(|(h, m)| active_schedule_at(schedules, h, m).cloned());

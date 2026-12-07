@@ -281,7 +281,24 @@ impl GuiApp {
             "No HID devices found — Dry Run".to_owned()
         };
 
-        let scheduler = ProfileScheduler::new_seeded(&persisted.schedules, local_time_hm());
+        let now_hm = local_time_hm();
+        let scheduler = ProfileScheduler::new_seeded(&persisted.schedules, now_hm);
+        let tray = SystemTray::spawn();
+        let autostart_enabled = autostart::is_enabled();
+        klar_rgb_core::diag::info(&format!(
+            "gui init: minimized={}, dry_run={}, tray={}, autostart={}, devices={}, profiles={}, active_profile={:?}, schedules={}, seeded_rule={:?}",
+            cfg.start_minimized,
+            cfg.dry_run,
+            tray.is_some(),
+            autostart_enabled,
+            slots.len().saturating_sub(1),
+            persisted.profiles.len(),
+            persisted.active_profile,
+            persisted.schedules.len(),
+            scheduler
+                .effective()
+                .map(|e| format!("{}->{}", e.time_label(), e.profile)),
+        ));
 
         let mut app = Self {
             scripts_dir: cfg.scripts_dir,
@@ -295,8 +312,8 @@ impl GuiApp {
             start_time: Instant::now(),
             status_msg,
             dry_run_only: cfg.dry_run,
-            tray: SystemTray::spawn(),
-            autostart_enabled: autostart::is_enabled(),
+            tray,
+            autostart_enabled,
             profile_name_input: String::new(),
             schedule_time_input: String::new(),
             scheduler,
@@ -342,11 +359,15 @@ impl GuiApp {
         }
     }
 
-    fn apply_profile(&mut self, name: &str) -> Task<Message> {
+    fn apply_profile(&mut self, name: &str, source: &str) -> Task<Message> {
         if !self.persisted.apply_profile(name) {
+            klar_rgb_core::diag::error(&format!(
+                "profile apply failed (source={source}): unknown profile '{name}'"
+            ));
             return Task::none();
         }
         let mut tasks = Vec::new();
+        let mut applied_summary = Vec::new();
         for idx in 0..self.slots.len() {
             let dev_id = self.slots[idx].info.id.clone();
             let Some(saved) = self.persisted.devices.get(&dev_id).cloned() else {
@@ -360,27 +381,55 @@ impl GuiApp {
                     self.slots[idx].preview.resize(clamped, Rgb::BLACK);
                 }
             }
-            if let Some(ref script_ref) = saved.script
-                && let Some(path) = resolve_script_path(&self.scripts_dir, script_ref)
-                && let Ok(src) = fs::read_to_string(&path)
-            {
-                self.slots[idx].assign_script(path, &src);
+            if let Some(ref script_ref) = saved.script {
+                match resolve_script_path(&self.scripts_dir, script_ref) {
+                    Some(path) => match fs::read_to_string(&path) {
+                        Ok(src) => self.slots[idx].assign_script(path, &src),
+                        Err(e) => klar_rgb_core::diag::error(&format!(
+                            "profile '{name}' failed reading '{}' for {dev_id}: {e}",
+                            path.display()
+                        )),
+                    },
+                    None => klar_rgb_core::diag::error(&format!(
+                        "profile '{name}' script '{script_ref}' not found for {dev_id}"
+                    )),
+                }
             }
             let want_play = saved.playing.unwrap_or(self.slots[idx].playing);
             if want_play && (!self.dry_run_only || self.slots[idx].info.is_dry_run) {
-                if self.slots[idx].ensure_connected().is_ok() {
-                    self.slots[idx].playing = true;
-                    self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
-                    tasks.push(self.run_slot_tick(idx));
+                match self.slots[idx].ensure_connected() {
+                    Ok(()) => {
+                        self.slots[idx].playing = true;
+                        self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                        tasks.push(self.run_slot_tick(idx));
+                    }
+                    Err(e) => klar_rgb_core::diag::error(&format!(
+                        "profile '{name}' failed connecting {dev_id}: {e}"
+                    )),
                 }
             } else {
                 self.slots[idx].playing = false;
                 self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
             }
+            if !self.slots[idx].info.is_dry_run {
+                applied_summary.push(format!(
+                    "{dev_id}={}({})",
+                    self.slots[idx].script_label(),
+                    if self.slots[idx].playing {
+                        "play"
+                    } else {
+                        "pause"
+                    }
+                ));
+            }
         }
         self.load_editor_from_selected_slot();
         self.save_state();
         self.sync_tray_profiles();
+        klar_rgb_core::diag::info(&format!(
+            "profile applied: '{name}' (source={source}) [{}]",
+            applied_summary.join(", ")
+        ));
         self.status_msg = format!("Profile: {name}");
         Task::batch(tasks)
     }
@@ -524,7 +573,11 @@ impl GuiApp {
                     && let Some(hm) = local_time_hm()
                     && let Some(profile) = self.scheduler.poll(&self.persisted.schedules, hm)
                 {
-                    let switch_task = self.apply_profile(&profile);
+                    klar_rgb_core::diag::info(&format!(
+                        "schedule triggered at {:02}:{:02} -> '{profile}'",
+                        hm.0, hm.1
+                    ));
+                    let switch_task = self.apply_profile(&profile, "schedule");
                     self.status_msg = format!("Scheduled → {profile}");
                     tasks.push(switch_task);
                 }
@@ -709,11 +762,12 @@ impl GuiApp {
                     self.profile_name_input.clear();
                     self.save_state();
                     self.sync_tray_profiles();
+                    klar_rgb_core::diag::info(&format!("profile saved: '{name}'"));
                     self.status_msg = format!("Saved profile: {name}");
                 }
             }
             Message::ApplyProfile(name) => {
-                return self.apply_profile(&name);
+                return self.apply_profile(&name, "gui");
             }
             Message::DeleteProfile(name) => {
                 if self.persisted.delete_profile(&name) {
@@ -721,6 +775,7 @@ impl GuiApp {
                         .resync(&self.persisted.schedules, local_time_hm());
                     self.save_state();
                     self.sync_tray_profiles();
+                    klar_rgb_core::diag::info(&format!("profile deleted: '{name}'"));
                     self.status_msg = format!("Deleted profile: {name}");
                 }
             }
@@ -741,14 +796,25 @@ impl GuiApp {
                     self.scheduler
                         .resync(&self.persisted.schedules, local_time_hm());
                     self.save_state();
+                    klar_rgb_core::diag::info(&format!(
+                        "schedule added: {hour:02}:{minute:02} -> '{profile}'"
+                    ));
                     self.status_msg = format!("Scheduled {hour:02}:{minute:02} → {profile}");
                 }
             }
             Message::RemoveSchedule(idx) => {
+                let removed = self.persisted.schedules.get(idx).cloned();
                 if self.persisted.remove_schedule(idx) {
                     self.scheduler
                         .resync(&self.persisted.schedules, local_time_hm());
                     self.save_state();
+                    if let Some(r) = removed {
+                        klar_rgb_core::diag::info(&format!(
+                            "schedule removed: {} -> '{}'",
+                            r.time_label(),
+                            r.profile
+                        ));
+                    }
                     self.status_msg = "Removed schedule".to_owned();
                 }
             }
@@ -758,6 +824,7 @@ impl GuiApp {
                     Ok(()) => {
                         self.autostart_enabled = target;
                         self.sync_tray_profiles();
+                        klar_rgb_core::diag::info(&format!("autostart set to {target}"));
                         self.status_msg = if target {
                             "Auto-start with Windows enabled (starts in tray)".to_owned()
                         } else {
@@ -765,6 +832,7 @@ impl GuiApp {
                         };
                     }
                     Err(e) => {
+                        klar_rgb_core::diag::error(&format!("autostart toggle failed: {e}"));
                         self.status_msg = format!("Auto-start error: {e}");
                     }
                 }
@@ -815,7 +883,7 @@ impl GuiApp {
                 {
                     return match evt {
                         TrayEvent::Show => self.update(Message::ShowFromTray),
-                        TrayEvent::SwitchProfile(name) => self.apply_profile(&name),
+                        TrayEvent::SwitchProfile(name) => self.apply_profile(&name, "tray"),
                         TrayEvent::ToggleAutostart => self.update(Message::ToggleAutostart),
                         TrayEvent::Quit => self.update(Message::ExitApp),
                     };
@@ -823,11 +891,13 @@ impl GuiApp {
             }
             Message::HideToTray => {
                 if self.tray.is_some() {
+                    klar_rgb_core::diag::info("window hidden to tray");
                     return window::get_latest()
                         .and_then(|id| window::change_mode(id, window::Mode::Hidden));
                 }
             }
             Message::ShowFromTray => {
+                klar_rgb_core::diag::info("window restored from tray");
                 return window::get_latest().and_then(|id| {
                     Task::batch([
                         window::change_mode(id, window::Mode::Windowed),
