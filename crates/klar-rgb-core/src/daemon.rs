@@ -111,6 +111,31 @@ impl ManagedSlot {
         Ok(())
     }
 
+    fn has_hid_error(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|w| w.snapshot().hid_error.is_some())
+    }
+
+    /// Re-open a disconnected USB HID device (e.g. after monitor sleep / wake).
+    /// Drops the stale handle so it stops spamming errors while asleep, and restores
+    /// the running script once the device comes back online.
+    fn try_reconnect(&mut self, start_time: Instant) -> bool {
+        if self.info.is_dry_run || !self.playing {
+            return false;
+        }
+        self.worker = None;
+        if self.ensure_connected(start_time).is_ok() {
+            crate::diag::info(&format!(
+                "reconnected {} after HID disconnect",
+                self.info.name
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
     fn assign_script(&mut self, path: PathBuf, src: &str) {
         self.script_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.script_path = Some(path);
@@ -195,6 +220,7 @@ pub struct RgbDaemonCore {
     dry_run_only: bool,
     status_msg: String,
     scheduler: ProfileScheduler,
+    last_reconnect_attempt: Option<Instant>,
 }
 
 impl RgbDaemonCore {
@@ -310,6 +336,7 @@ impl RgbDaemonCore {
             dry_run_only: cfg.dry_run,
             status_msg,
             scheduler,
+            last_reconnect_attempt: None,
         };
 
         let fallback = scripts.first().cloned();
@@ -389,7 +416,29 @@ impl RgbDaemonCore {
             }
         }
 
-        // 2. Time-based profile scheduler
+        // 2. Auto-reconnect disconnected USB HID devices (e.g. monitor sleep/wake)
+        let now = Instant::now();
+        let should_retry = self
+            .last_reconnect_attempt
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+        if should_retry {
+            let mut attempted = false;
+            let start_time = self.start_time;
+            for slot in &mut self.slots {
+                if !slot.info.is_dry_run
+                    && slot.playing
+                    && (slot.worker.is_none() || slot.has_hid_error())
+                {
+                    attempted = true;
+                    slot.try_reconnect(start_time);
+                }
+            }
+            if attempted {
+                self.last_reconnect_attempt = Some(now);
+            }
+        }
+
+        // 3. Time-based profile scheduler
         if !self.persisted.schedules.is_empty()
             && let Some(hm) = local_time_hm()
             && let Some(profile) = self.scheduler.poll(&self.persisted.schedules, hm)

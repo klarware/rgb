@@ -4,7 +4,7 @@ mod tray;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
@@ -51,6 +51,7 @@ pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let mut autostart_enabled = autostart::is_enabled();
     let mut last_menu: Option<(Vec<String>, Option<String>, bool)> = None;
     let mut gui_child: Option<std::process::Child> = None;
+    let mut last_gui_launch: Option<Instant> = None;
 
     klar_rgb_core::diag::info(&format!(
         "tray daemon started: addr={}, tray={}, autostart={}",
@@ -78,11 +79,15 @@ pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
             while let Some(evt) = t.poll_event() {
                 match evt {
                     TrayEvent::Show => {
-                        if gui_child.is_some() {
+                        if gui_child.is_some()
+                            || last_gui_launch
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+                        {
                             klar_rgb_core::diag::info("tray: GUI client already open");
                             continue;
                         }
                         klar_rgb_core::diag::info("tray: launching GUI client");
+                        last_gui_launch = Some(Instant::now());
                         if let Ok(exe) = std::env::current_exe() {
                             let mut cmd = Command::new(exe);
                             cmd.arg("--scripts-dir").arg(&scripts_dir);
