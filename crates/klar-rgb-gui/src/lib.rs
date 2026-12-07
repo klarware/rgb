@@ -1216,6 +1216,13 @@ impl<'a> Program<Message> for LedPreviewCanvas<'a> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
+        // Always fill the full canvas bounds so tiny-skia damage tracking never leaves stale pixels
+        // when switching between devices with different LED counts.
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            bounds.size(),
+            Color::from_rgb(0.08, 0.085, 0.095),
+        );
         let n = self.leds.len();
         if n == 0 {
             return vec![frame.into_geometry()];
