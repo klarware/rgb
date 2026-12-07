@@ -1,6 +1,10 @@
+mod tray;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
+
+use tray::{SystemTray, TrayEvent};
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
@@ -60,6 +64,10 @@ enum Message {
         modified_key: Key,
         modifiers: Modifiers,
     },
+    PollTray,
+    HideToTray,
+    ShowFromTray,
+    CloseRequested,
     ExitApp,
 }
 
@@ -174,6 +182,7 @@ struct GuiApp {
     start_time: Instant,
     status_msg: String,
     dry_run_only: bool,
+    tray: Option<SystemTray>,
 }
 
 impl GuiApp {
@@ -269,6 +278,7 @@ impl GuiApp {
             start_time: Instant::now(),
             status_msg,
             dry_run_only: cfg.dry_run,
+            tray: SystemTray::spawn(),
         };
 
         let cli_script = cfg.initial_script.filter(|p| p.is_file());
@@ -645,7 +655,42 @@ impl GuiApp {
                     return self.update(Message::SaveAndReload);
                 }
             }
-            Message::ExitApp => return fast_exit(),
+            Message::PollTray => {
+                if let Some(ref tray) = self.tray
+                    && let Some(evt) = tray.poll_event()
+                {
+                    return match evt {
+                        TrayEvent::Show => self.update(Message::ShowFromTray),
+                        TrayEvent::Quit => self.update(Message::ExitApp),
+                    };
+                }
+            }
+            Message::HideToTray => {
+                if self.tray.is_some() {
+                    return window::get_latest()
+                        .and_then(|id| window::change_mode(id, window::Mode::Hidden));
+                }
+            }
+            Message::ShowFromTray => {
+                return window::get_latest().and_then(|id| {
+                    Task::batch([
+                        window::change_mode(id, window::Mode::Windowed),
+                        window::gain_focus(id),
+                    ])
+                });
+            }
+            Message::CloseRequested => {
+                if self.tray.is_some() {
+                    return self.update(Message::HideToTray);
+                }
+                return self.update(Message::ExitApp);
+            }
+            Message::ExitApp => {
+                if let Some(ref tray) = self.tray {
+                    tray.shutdown();
+                }
+                return fast_exit();
+            }
         }
         Task::none()
     }
@@ -665,8 +710,13 @@ impl GuiApp {
             }),
             _ => None,
         });
-        let close = window::close_requests().map(|_| Message::ExitApp);
-        Subscription::batch([hot_reload, keys, close])
+        let close = window::close_requests().map(|_| Message::CloseRequested);
+        if self.tray.is_some() {
+            let tray_poll = time::every(Duration::from_millis(200)).map(|_| Message::PollTray);
+            Subscription::batch([hot_reload, keys, close, tray_poll])
+        } else {
+            Subscription::batch([hot_reload, keys, close])
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -695,6 +745,11 @@ impl GuiApp {
                 text(format!("Pace: {pace_label}")).size(12).color(FG_MUTED),
                 horizontal_space(),
                 text(&self.status_msg).size(11).color(FG_MUTED),
+                if self.tray.is_some() {
+                    Element::from(toolbar_button("Tray", BG_CHROME, Message::HideToTray))
+                } else {
+                    Element::from(horizontal_space().width(Length::Fixed(0.0)))
+                },
             ]
             .spacing(6)
             .padding([5, 10]),
