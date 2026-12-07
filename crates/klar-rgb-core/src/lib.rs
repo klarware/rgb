@@ -16,5 +16,5 @@ pub use script::{
     list_scripts,
 };
 pub use state::{
-    AppState, DeviceState, default_state_path, encode_script_path, resolve_script_path,
+    AppState, DeviceState, Profile, default_state_path, encode_script_path, resolve_script_path,
 };

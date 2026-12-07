@@ -11,7 +11,7 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::canvas::{self, Geometry, Path, Program};
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, row, scrollable, text,
-    text_editor, vertical_rule,
+    text_editor, text_input, vertical_rule,
 };
 use iced::{
     Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Size,
@@ -59,6 +59,10 @@ enum Message {
     SaveAndReload,
     TogglePlay,
     ChangeLedCount(isize),
+    ProfileNameChanged(String),
+    SaveProfile,
+    ApplyProfile(String),
+    DeleteProfile(String),
     KeyEvent {
         key: Key,
         modified_key: Key,
@@ -183,6 +187,7 @@ struct GuiApp {
     status_msg: String,
     dry_run_only: bool,
     tray: Option<SystemTray>,
+    profile_name_input: String,
 }
 
 impl GuiApp {
@@ -279,6 +284,7 @@ impl GuiApp {
             status_msg,
             dry_run_only: cfg.dry_run,
             tray: SystemTray::spawn(),
+            profile_name_input: String::new(),
         };
 
         let cli_script = cfg.initial_script.filter(|p| p.is_file());
@@ -306,8 +312,61 @@ impl GuiApp {
             }
         }
         app.load_editor_from_selected_slot();
+        app.sync_tray_profiles();
 
         (app, Task::batch(tasks))
+    }
+
+    fn sync_tray_profiles(&self) {
+        if let Some(ref tray) = self.tray {
+            tray.set_profiles(
+                self.persisted.profile_names(),
+                self.persisted.active_profile.clone(),
+            );
+        }
+    }
+
+    fn apply_profile(&mut self, name: &str) -> Task<Message> {
+        if !self.persisted.apply_profile(name) {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for idx in 0..self.slots.len() {
+            let dev_id = self.slots[idx].info.id.clone();
+            let Some(saved) = self.persisted.devices.get(&dev_id).cloned() else {
+                continue;
+            };
+            if let Some(count) = saved.led_count {
+                let clamped = count.clamp(1, 120);
+                if self.slots[idx].led_count != clamped {
+                    self.slots[idx].led_count = clamped;
+                    self.slots[idx].strip.resize(clamped);
+                    self.slots[idx].preview.resize(clamped, Rgb::BLACK);
+                }
+            }
+            if let Some(ref script_ref) = saved.script
+                && let Some(path) = resolve_script_path(&self.scripts_dir, script_ref)
+                && let Ok(src) = fs::read_to_string(&path)
+            {
+                self.slots[idx].assign_script(path, &src);
+            }
+            let want_play = saved.playing.unwrap_or(self.slots[idx].playing);
+            if want_play && (!self.dry_run_only || self.slots[idx].info.is_dry_run) {
+                if self.slots[idx].ensure_connected().is_ok() {
+                    self.slots[idx].playing = true;
+                    self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                    tasks.push(self.run_slot_tick(idx));
+                }
+            } else {
+                self.slots[idx].playing = false;
+                self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+            }
+        }
+        self.load_editor_from_selected_slot();
+        self.save_state();
+        self.sync_tray_profiles();
+        self.status_msg = format!("Profile: {name}");
+        Task::batch(tasks)
     }
 
     fn save_state(&mut self) {
@@ -615,6 +674,30 @@ impl GuiApp {
                     return self.run_slot_tick(idx);
                 }
             }
+            Message::ProfileNameChanged(s) => {
+                self.profile_name_input = s;
+            }
+            Message::SaveProfile => {
+                // Flush current device slots into persisted.devices before snapshotting
+                self.save_state();
+                let raw = self.profile_name_input.clone();
+                if let Some(name) = self.persisted.save_profile(&raw) {
+                    self.profile_name_input.clear();
+                    self.save_state();
+                    self.sync_tray_profiles();
+                    self.status_msg = format!("Saved profile: {name}");
+                }
+            }
+            Message::ApplyProfile(name) => {
+                return self.apply_profile(&name);
+            }
+            Message::DeleteProfile(name) => {
+                if self.persisted.delete_profile(&name) {
+                    self.save_state();
+                    self.sync_tray_profiles();
+                    self.status_msg = format!("Deleted profile: {name}");
+                }
+            }
             Message::KeyEvent {
                 key,
                 modified_key,
@@ -661,6 +744,7 @@ impl GuiApp {
                 {
                     return match evt {
                         TrayEvent::Show => self.update(Message::ShowFromTray),
+                        TrayEvent::SwitchProfile(name) => self.apply_profile(&name),
                         TrayEvent::Quit => self.update(Message::ExitApp),
                     };
                 }
@@ -795,6 +879,39 @@ impl GuiApp {
                 active,
                 Message::SelectDevice(idx),
             ));
+        }
+
+        sidebar_items.push(container(horizontal_rule(1)).padding([6, 8]).into());
+        sidebar_items.push(
+            row![text("PROFILES").size(10).color(FG_MUTED)]
+                .padding([4, 8])
+                .into(),
+        );
+        sidebar_items.push(
+            row![
+                text_input("Profile name...", &self.profile_name_input)
+                    .on_input(Message::ProfileNameChanged)
+                    .on_submit(Message::SaveProfile)
+                    .size(11)
+                    .padding([4, 6])
+                    .width(Length::Fill),
+                toolbar_button("Save", BG_SELECTED, Message::SaveProfile),
+            ]
+            .spacing(4)
+            .padding([2, 8])
+            .into(),
+        );
+        for name in self.persisted.profile_names() {
+            let active = self.persisted.active_profile.as_deref() == Some(name.as_str());
+            sidebar_items.push(
+                row![
+                    sidebar_button(&name, active, Message::ApplyProfile(name.clone())),
+                    toolbar_button("×", BG_SIDEBAR, Message::DeleteProfile(name)),
+                ]
+                .spacing(2)
+                .padding([0, 4])
+                .into(),
+            );
         }
 
         sidebar_items.push(container(horizontal_rule(1)).padding([6, 8]).into());
@@ -1120,5 +1237,42 @@ mod tests {
         assert_eq!(app2.active_slot().script_path, Some(chosen_script));
         assert_eq!(app2.active_slot().led_count, 17);
         assert!(!app2.active_slot().playing);
+    }
+
+    #[test]
+    fn gui_saves_switches_and_deletes_profiles() {
+        let dir = TempDir::new().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        let (mut app, _task) = GuiApp::new(GuiConfig {
+            scripts_dir,
+            initial_script: None,
+            dry_run: true,
+            led_count: 10,
+        });
+        let first = app.scripts.first().unwrap().clone();
+        let last = app.scripts.last().unwrap().clone();
+
+        // Save Profile A with first script & 12 LEDs
+        let _ = app.update(Message::SelectScript(first.clone()));
+        let _ = app.update(Message::ChangeLedCount(2)); // 10 -> 12
+        let _ = app.update(Message::ProfileNameChanged("Work".to_owned()));
+        let _ = app.update(Message::SaveProfile);
+
+        // Save Profile B with last script & 20 LEDs
+        let _ = app.update(Message::SelectScript(last.clone()));
+        let _ = app.update(Message::ChangeLedCount(8)); // 12 -> 20
+        let _ = app.update(Message::ProfileNameChanged("Gaming".to_owned()));
+        let _ = app.update(Message::SaveProfile);
+        assert_eq!(app.active_slot().led_count, 20);
+
+        // Switch back to Work -> restores first script & 12 LEDs
+        let _ = app.update(Message::ApplyProfile("Work".to_owned()));
+        assert_eq!(app.active_slot().script_path, Some(first));
+        assert_eq!(app.active_slot().led_count, 12);
+        assert_eq!(app.persisted.active_profile.as_deref(), Some("Work"));
+
+        // Delete Work
+        let _ = app.update(Message::DeleteProfile("Work".to_owned()));
+        assert_eq!(app.persisted.profile_names(), vec!["Gaming".to_owned()]);
     }
 }

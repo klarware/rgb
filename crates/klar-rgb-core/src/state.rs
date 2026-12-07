@@ -16,9 +16,17 @@ pub struct DeviceState {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Profile {
+    pub devices: BTreeMap<String, DeviceState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppState {
     pub selected_device_id: Option<String>,
+    pub active_profile: Option<String>,
     pub devices: BTreeMap<String, DeviceState>,
+    pub profiles: BTreeMap<String, Profile>,
 }
 
 /// Default location for `state.json`, adjacent to the scripts directory
@@ -69,6 +77,45 @@ impl AppState {
         }
     }
 
+    pub fn save_profile(&mut self, raw_name: &str) -> Option<String> {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let owned = name.to_owned();
+        self.profiles.insert(
+            owned.clone(),
+            Profile {
+                devices: self.devices.clone(),
+            },
+        );
+        self.active_profile = Some(owned.clone());
+        Some(owned)
+    }
+
+    pub fn apply_profile(&mut self, name: &str) -> bool {
+        let Some(profile) = self.profiles.get(name).cloned() else {
+            return false;
+        };
+        for (dev_id, dev_state) in profile.devices {
+            self.devices.insert(dev_id, dev_state);
+        }
+        self.active_profile = Some(name.to_owned());
+        true
+    }
+
+    pub fn delete_profile(&mut self, name: &str) -> bool {
+        let removed = self.profiles.remove(name).is_some();
+        if removed && self.active_profile.as_deref() == Some(name) {
+            self.active_profile = None;
+        }
+        removed
+    }
+
+    pub fn profile_names(&self) -> Vec<String> {
+        self.profiles.keys().cloned().collect()
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), CoreError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -113,7 +160,9 @@ mod tests {
 
         let mut state = AppState {
             selected_device_id: Some("alienware:187c:1015".to_owned()),
+            active_profile: None,
             devices: BTreeMap::new(),
+            profiles: BTreeMap::new(),
         };
         state.devices.insert(
             "alienware:187c:1015".to_owned(),
@@ -123,9 +172,28 @@ mod tests {
                 playing: Some(true),
             },
         );
+        assert_eq!(state.save_profile("  Gaming  "), Some("Gaming".to_owned()));
+        state.devices.insert(
+            "alienware:187c:1015".to_owned(),
+            DeviceState {
+                script: Some("solid.rhai".to_owned()),
+                led_count: Some(3),
+                playing: Some(false),
+            },
+        );
+        assert!(state.apply_profile("Gaming"));
+        assert_eq!(
+            state.devices["alienware:187c:1015"].script.as_deref(),
+            Some("breathing.rhai")
+        );
+        assert_eq!(state.profile_names(), vec!["Gaming".to_owned()]);
+
         state.save(&state_path).expect("save");
-        let loaded = AppState::load(&state_path);
+        let mut loaded = AppState::load(&state_path);
         assert_eq!(loaded, state);
+        assert!(loaded.delete_profile("Gaming"));
+        assert!(loaded.active_profile.is_none());
+        assert!(loaded.profile_names().is_empty());
     }
 
     #[test]

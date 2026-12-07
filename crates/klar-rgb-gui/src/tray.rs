@@ -1,17 +1,20 @@
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     Show,
+    SwitchProfile(String),
     Quit,
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
     use super::TrayEvent;
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use std::thread;
 
     const WM_NULL: u32 = 0x0000;
@@ -31,6 +34,7 @@ mod imp {
     const NIF_TIP: u32 = 0x0000_0004;
 
     const MF_STRING: u32 = 0x0000_0000;
+    const MF_CHECKED: u32 = 0x0000_0008;
     const MF_SEPARATOR: u32 = 0x0000_0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
     const TPM_NONOTIFY: u32 = 0x0080;
@@ -38,13 +42,28 @@ mod imp {
 
     const ID_SHOW: usize = 1001;
     const ID_QUIT: usize = 1002;
+    const ID_PROFILE_BASE: usize = 2000;
     const TRAY_UID: u32 = 1;
 
-    const BIT_SHOW: u8 = 1 << 0;
-    const BIT_QUIT: u8 = 1 << 1;
+    #[derive(Default)]
+    struct TrayShared {
+        profiles: Vec<String>,
+        active_profile: Option<String>,
+        events: VecDeque<TrayEvent>,
+    }
 
-    static TRAY_BITS: AtomicU8 = AtomicU8::new(0);
+    static TRAY_SHARED: OnceLock<Mutex<TrayShared>> = OnceLock::new();
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    fn shared() -> &'static Mutex<TrayShared> {
+        TRAY_SHARED.get_or_init(|| Mutex::new(TrayShared::default()))
+    }
+
+    fn push_event(evt: TrayEvent) {
+        if let Ok(mut g) = shared().lock() {
+            g.events.push_back(evt);
+        }
+    }
 
     #[repr(C)]
     struct Point {
@@ -195,8 +214,13 @@ mod imp {
             WM_TRAYICON => {
                 let evt = (lparam as u32) & 0xFFFF;
                 if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK {
-                    TRAY_BITS.fetch_or(BIT_SHOW, Ordering::Release);
+                    push_event(TrayEvent::Show);
                 } else if evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU {
+                    let (profiles, active_profile) = shared()
+                        .lock()
+                        .map(|g| (g.profiles.clone(), g.active_profile.clone()))
+                        .unwrap_or_default();
+
                     // SAFETY: Standard Win32 popup menu sequence on the owning tray window thread.
                     unsafe {
                         let menu = CreatePopupMenu();
@@ -204,6 +228,21 @@ mod imp {
                             let show_txt = utf16_z("Show Klar RGB");
                             let quit_txt = utf16_z("Quit");
                             AppendMenuW(menu, MF_STRING, ID_SHOW, show_txt.as_ptr());
+
+                            if !profiles.is_empty() {
+                                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                                for (i, name) in profiles.iter().enumerate() {
+                                    let flags = if active_profile.as_deref() == Some(name.as_str())
+                                    {
+                                        MF_STRING | MF_CHECKED
+                                    } else {
+                                        MF_STRING
+                                    };
+                                    let label = utf16_z(name);
+                                    AppendMenuW(menu, flags, ID_PROFILE_BASE + i, label.as_ptr());
+                                }
+                            }
+
                             AppendMenuW(menu, MF_SEPARATOR, 0, null());
                             AppendMenuW(menu, MF_STRING, ID_QUIT, quit_txt.as_ptr());
                             let mut pt = Point { x: 0, y: 0 };
@@ -217,13 +256,17 @@ mod imp {
                                 0,
                                 hwnd,
                                 null(),
-                            );
+                            ) as usize;
                             DestroyMenu(menu);
                             PostMessageW(hwnd, WM_NULL, 0, 0);
-                            if cmd as usize == ID_SHOW {
-                                TRAY_BITS.fetch_or(BIT_SHOW, Ordering::Release);
-                            } else if cmd as usize == ID_QUIT {
-                                TRAY_BITS.fetch_or(BIT_QUIT, Ordering::Release);
+                            if cmd == ID_SHOW {
+                                push_event(TrayEvent::Show);
+                            } else if cmd == ID_QUIT {
+                                push_event(TrayEvent::Quit);
+                            } else if cmd >= ID_PROFILE_BASE
+                                && let Some(name) = profiles.get(cmd - ID_PROFILE_BASE)
+                            {
+                                push_event(TrayEvent::SwitchProfile(name.clone()));
                             }
                         }
                     }
@@ -258,7 +301,9 @@ mod imp {
             if cfg!(test) {
                 return None;
             }
-            TRAY_BITS.store(0, Ordering::Release);
+            if let Ok(mut g) = shared().lock() {
+                g.events.clear();
+            }
             let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
             thread::Builder::new()
                 .name("klar-rgb-tray".to_owned())
@@ -330,15 +375,15 @@ mod imp {
             }
         }
 
-        pub fn poll_event(&self) -> Option<TrayEvent> {
-            let bits = TRAY_BITS.swap(0, Ordering::AcqRel);
-            if bits & BIT_QUIT != 0 {
-                Some(TrayEvent::Quit)
-            } else if bits & BIT_SHOW != 0 {
-                Some(TrayEvent::Show)
-            } else {
-                None
+        pub fn set_profiles(&self, profiles: Vec<String>, active_profile: Option<String>) {
+            if let Ok(mut g) = shared().lock() {
+                g.profiles = profiles;
+                g.active_profile = active_profile;
             }
+        }
+
+        pub fn poll_event(&self) -> Option<TrayEvent> {
+            shared().lock().ok().and_then(|mut g| g.events.pop_front())
         }
 
         pub fn shutdown(&self) {
@@ -372,6 +417,8 @@ mod imp {
         pub fn spawn() -> Option<Self> {
             None
         }
+
+        pub fn set_profiles(&self, _profiles: Vec<String>, _active_profile: Option<String>) {}
 
         pub fn poll_event(&self) -> Option<TrayEvent> {
             None
