@@ -219,39 +219,86 @@ fn build_razer_custom_frame_report(
     build_razer_report(transaction_id, 0x0F, 0x03, &args[..data_len])
 }
 
-/// Build an AlienFX v9 193-byte direct-color packet for modern Alienware QD-OLED monitors (`187C:1015`).
+/// Build an AlienFX v9 193-byte direct-color packet for Alienware monitors (`0xFFDA/0x00DA`).
 #[cfg(any(target_os = "windows", test))]
-fn build_alienfx_v9_color_packet(zone_mask: u8, color: Rgb) -> [u8; ALIENFX_V9_REPORT_LEN] {
+fn build_alienfx_v9_color_packet(
+    led_id: u8,
+    color: Rgb,
+    brightness: u8,
+) -> [u8; ALIENFX_V9_REPORT_LEN] {
     let mut pkt = [0u8; ALIENFX_V9_REPORT_LEN];
     pkt[0] = 0x00; // HID Report ID 0
-    // COMMV9_colorSet header at [1..=11]
     pkt[1] = 0x40;
     pkt[2] = 0xC6;
-    pkt[7] = 0x0A; // payload length = 10
+    pkt[7] = 0x0A;
     pkt[9] = 0x6E;
     pkt[11] = 0x82;
-    // Color payload at offset 0x41 (byte 65 = 1 + 0x40)
-    pkt[0x41] = 0x51;
-    pkt[0x42] = 0x87; // Color opcode
-    pkt[0x43] = 0xD0;
-    pkt[0x44] = 0x04; // Color type
-    pkt[0x45] = zone_mask;
-    pkt[0x46] = color.r;
-    pkt[0x47] = color.g;
-    pkt[0x48] = color.b;
-    pkt[0x49] = 0x64; // brightness = 100
-    pkt[0x4A] = color.r ^ color.g ^ color.b ^ zone_mask ^ 0x08;
+    pkt[65] = 0x51;
+    pkt[66] = 0x87;
+    pkt[67] = 0xD0;
+    pkt[68] = 0x04;
+    pkt[69] = led_id;
+    pkt[70] = color.r;
+    pkt[71] = color.g;
+    pkt[72] = color.b;
+    pkt[73] = brightness;
+    let mut checksum = 0x6Eu8;
+    for &b in &pkt[65..74] {
+        checksum ^= b;
+    }
+    pkt[74] = checksum;
     pkt
 }
 
 #[cfg(target_os = "windows")]
-fn build_alienfx_v9_update_packet() -> [u8; ALIENFX_V9_REPORT_LEN] {
-    let mut pkt = [0u8; ALIENFX_V9_REPORT_LEN];
-    pkt[0] = 0x00;
-    pkt[1] = 0x40;
-    pkt[2] = 0xE1;
-    pkt[3] = 0x01;
-    pkt
+const ALIENFX_V9_OEM_KEY_AW2725QF: &[u8] = &[
+    0x1D, 0xC6, 0x32, 0x5A, 0x3F, 0xD1, 0x85, 0xCD, 0x57, 0x1A, 0xED, 0xB8, 0x62,
+];
+
+#[cfg(target_os = "windows")]
+const ALIENFX_V9_OEM_KEY_AW3423DWF: &[u8] = &[
+    0xF5, 0x3F, 0xC1, 0x39, 0x44, 0x3A, 0x31, 0x79, 0x0D, 0xB1, 0x82, 0x76,
+];
+
+#[cfg(target_os = "windows")]
+fn generate_alienfx_v9_key(oem_key: &[u8], response: &[u8]) -> [u8; 8] {
+    let mut syn_key = [0u8; 8];
+    let mut sk_idx = 0usize;
+    let mut ok_idx = 0usize;
+    while ok_idx < oem_key.len() && sk_idx < 8 {
+        let sub_len = ((oem_key[ok_idx] & 1) + ((oem_key[ok_idx] & 0x10) >> 4)) as usize;
+        for _ in 0..sub_len {
+            if sk_idx >= 8 || ok_idx + 1 >= oem_key.len() {
+                break;
+            }
+            syn_key[sk_idx] = oem_key[ok_idx + 1] ^ oem_key[ok_idx];
+            ok_idx += 1;
+            sk_idx += 1;
+        }
+        ok_idx += 1;
+    }
+
+    if response.len() < 16 {
+        return syn_key;
+    }
+
+    let v15 = u16::from(response[15]) | (u16::from(response[0]) << 8);
+    let parity_odd = (v15.count_ones() % 2) != 0;
+    let mut out = [0u8; 8];
+    if parity_odd {
+        out.copy_from_slice(&response[0..8]);
+        let idx = (response[14] & 0x07) as usize;
+        out[idx] ^= response[idx + 8];
+    } else {
+        out.copy_from_slice(&response[8..16]);
+        let idx = (response[6] & 0x07) as usize;
+        out[idx] ^= response[idx];
+    }
+
+    for i in 0..8 {
+        syn_key[i] ^= out[i];
+    }
+    syn_key
 }
 
 /// Build an AlienFX v6 65-byte direct-color packet for Alienware monitors (`0x92 0x37 ...`).
@@ -356,17 +403,14 @@ mod platform {
                 });
             } else if vid == ALIENWARE_VID && ALIENWARE_MONITOR_PIDS.contains(&pid) {
                 seen.push((vid, pid));
-                let product = dev
-                    .product_string()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Alienware Monitor AlienFX");
+                let product = alienware_monitor_name(pid, dev.product_string());
                 found.push(DeviceInfo {
                     id: format!("alienware:{vid:04x}:{pid:04x}"),
                     name: format!("{product} ({vid:04X}:{pid:04X})"),
                     kind: DeviceKind::AlienwareMonitor,
                     vid,
                     pid,
-                    default_led_count: 4,
+                    default_led_count: 3,
                     is_dry_run: false,
                 });
             }
@@ -668,6 +712,34 @@ mod platform {
                 Ok(())
             }
         }
+
+        fn get_input_report(&self, buf: &mut [u8]) -> Result<(), CoreError> {
+            #[link(name = "hid")]
+            unsafe extern "system" {
+                fn HidD_GetInputReport(
+                    hid_device_object: *mut std::ffi::c_void,
+                    report_buffer: *mut std::ffi::c_void,
+                    report_buffer_length: u32,
+                ) -> u8;
+            }
+            // SAFETY: Valid owned HID handle and mutable byte slice pointer/length.
+            let ok = unsafe {
+                HidD_GetInputReport(
+                    self.0,
+                    buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+                    buf.len() as u32,
+                )
+            };
+            if ok == 0 {
+                Err(CoreError::Hid(format!(
+                    "HidD_GetInputReport({}B) failed: {}",
+                    buf.len(),
+                    std::io::Error::last_os_error()
+                )))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     impl Drop for WinHidHandle {
@@ -682,11 +754,23 @@ mod platform {
         }
     }
 
+    fn alienware_monitor_name<'a>(pid: u16, product: Option<&'a str>) -> &'a str {
+        match pid {
+            0x1015 => "Alienware AW2725QF",
+            0x100E => "Alienware AW3423DWF",
+            0x1013 => "Alienware AW3225QF",
+            _ => product
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("HID Device"))
+                .unwrap_or("Alienware Monitor AlienFX"),
+        }
+    }
+
     pub struct AlienwareMonitorDevice {
         info: DeviceInfo,
         device: HidDevice,
         win_handle: Option<WinHidHandle>,
         proto: AlienFxProto,
+        last_v9_zones: [Option<Rgb>; 3],
     }
 
     impl AlienwareMonitorDevice {
@@ -696,11 +780,7 @@ mod platform {
                 .device_list()
                 .find(|d| d.vendor_id() == vid && d.product_id() == pid)
                 .ok_or_else(|| CoreError::DeviceNotFound(format!("{vid:04X}:{pid:04X}")))?;
-            let product = target
-                .product_string()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Alienware Monitor AlienFX")
-                .to_owned();
+            let product = alienware_monitor_name(pid, target.product_string()).to_owned();
             let win_handle = WinHidHandle::open(target.path()).ok();
             let device = target
                 .open_device(&api)
@@ -730,34 +810,109 @@ mod platform {
                     kind: DeviceKind::AlienwareMonitor,
                     vid,
                     pid,
-                    default_led_count: 4,
+                    default_led_count: 3,
                     is_dry_run: false,
                 },
                 device,
                 win_handle,
                 proto: AlienFxProto::Unknown,
+                last_v9_zones: [None; 3],
             })
         }
 
-        fn send_output(&self, pkt: &[u8]) -> Result<(), CoreError> {
-            if let Some(ref h) = self.win_handle
-                && h.set_output_report(pkt).is_ok()
+        fn send_output(&self, step: &str, pkt: &[u8]) -> Result<(), CoreError> {
+            let write_err = match self.device.write(pkt) {
+                Ok(_) => return Ok(()),
+                Err(e) => e.to_string(),
+            };
+            if let Some(ref h) = self.win_handle {
+                h.set_output_report(pkt).map_err(|e| {
+                    CoreError::Hid(format!(
+                        "[{step}] {e}; hid_write({}B)={write_err}",
+                        pkt.len(),
+                    ))
+                })
+            } else {
+                Err(CoreError::Hid(format!(
+                    "[{step}] hid_write({}B) failed: {write_err}",
+                    pkt.len(),
+                )))
+            }
+        }
+
+        fn v9_params(&self) -> (&'static [u8], u8, [u8; 3], u8) {
+            if self.info.pid == 0x1015 {
+                // Alienware AW2725QF (187C:1015): Logo=0x02, Number=0x01, Power=0x04, All=0x07
+                (ALIENFX_V9_OEM_KEY_AW2725QF, 0x07, [0x02, 0x01, 0x04], 0xFF)
+            } else {
+                // Alienware AW3423DWF (187C:100E): Logo=0x01, Number=0x02, Power=0x08, All=0x0B
+                (ALIENFX_V9_OEM_KEY_AW3423DWF, 0x0B, [0x01, 0x02, 0x08], 0x64)
+            }
+        }
+
+        fn perform_v9_login(&self, oem_key: &[u8]) -> Result<(), CoreError> {
+            let mut init_pkt = [0u8; ALIENFX_V9_REPORT_LEN];
+            init_pkt[0] = 0x00;
+            init_pkt[1] = 0x40;
+            init_pkt[2] = 0xE1;
+            init_pkt[3] = 0x01;
+            self.send_output("v9_init", &init_pkt)?;
+
+            let mut resp = [0u8; ALIENFX_V9_REPORT_LEN];
+            resp[0] = 0x00;
+            if let Some(ref h) = self.win_handle {
+                h.get_input_report(&mut resp)
+                    .map_err(|e| CoreError::Hid(format!("[v9_challenge] {e}")))?;
+            } else {
+                self.device
+                    .read_timeout(&mut resp, 250)
+                    .map_err(|e| CoreError::Hid(format!("[v9_challenge] read failed: {e}")))?;
+            }
+
+            let key = generate_alienfx_v9_key(oem_key, &resp[1..17]);
+            let mut login_pkt = [0u8; ALIENFX_V9_REPORT_LEN];
+            login_pkt[0] = 0x00;
+            login_pkt[1] = 0x40;
+            login_pkt[2] = 0xE1;
+            login_pkt[3] = 0x02;
+            login_pkt[65..73].copy_from_slice(&key);
+            self.send_output("v9_login", &login_pkt)?;
+            Ok(())
+        }
+
+        fn apply_v9(&mut self, leds: &[Rgb]) -> Result<(), CoreError> {
+            let (oem_key, all_mask, zone_ids, brightness) = self.v9_params();
+            let c0 = leds[0];
+            let c1 = leds.get(1).copied().unwrap_or(c0);
+            let c2 = leds.get(2).copied().unwrap_or(c0);
+            let target = [c0, c1, c2];
+
+            if target
+                .iter()
+                .zip(self.last_v9_zones.iter())
+                .all(|(c, prev)| *prev == Some(*c))
             {
                 return Ok(());
             }
-            self.device
-                .write(pkt)
-                .map(|_| ())
-                .map_err(|e| CoreError::Hid(format!("HID write({}B) failed: {e}", pkt.len())))
-        }
 
-        fn apply_v9(&self, leds: &[Rgb]) -> Result<(), CoreError> {
-            for (zone, px) in leds.iter().take(4).enumerate() {
-                let mask = 1u8 << zone;
-                let pkt = build_alienfx_v9_color_packet(mask, *px);
-                self.send_output(&pkt)?;
+            if c0 == c1 && c1 == c2 {
+                self.perform_v9_login(oem_key)?;
+                let pkt = build_alienfx_v9_color_packet(all_mask, c0, brightness);
+                self.send_output("v9_color_all", &pkt)?;
+                self.last_v9_zones = [Some(c0), Some(c0), Some(c0)];
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            } else {
+                for (i, (zone_id, px)) in zone_ids.into_iter().zip(target).enumerate() {
+                    if self.last_v9_zones[i] == Some(px) {
+                        continue;
+                    }
+                    self.perform_v9_login(oem_key)?;
+                    let pkt = build_alienfx_v9_color_packet(zone_id, px, brightness);
+                    self.send_output("v9_color_zone", &pkt)?;
+                    self.last_v9_zones[i] = Some(px);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
-            let _ = self.send_output(&build_alienfx_v9_update_packet());
             Ok(())
         }
 
@@ -773,13 +928,13 @@ mod platform {
         }
 
         fn apply_v4(&self, leds: &[Rgb]) -> Result<(), CoreError> {
-            let _ = self.send_output(&build_alienfx_v4_control_packet(4));
-            let _ = self.send_output(&build_alienfx_v4_control_packet(1));
+            let _ = self.send_output("v4_ctrl4", &build_alienfx_v4_control_packet(4));
+            let _ = self.send_output("v4_ctrl1", &build_alienfx_v4_control_packet(1));
             for (zone, px) in leds.iter().take(4).enumerate() {
                 let pkt = build_alienfx_v4_color_packet(zone as u8, *px);
-                self.send_output(&pkt)?;
+                self.send_output("v4_color", &pkt)?;
             }
-            let _ = self.send_output(&build_alienfx_v4_control_packet(3));
+            let _ = self.send_output("v4_ctrl3", &build_alienfx_v4_control_packet(3));
             Ok(())
         }
     }
@@ -797,22 +952,26 @@ mod platform {
                 AlienFxProto::V9 => self.apply_v9(leds),
                 AlienFxProto::V6 => self.apply_v6(leds),
                 AlienFxProto::V4 => self.apply_v4(leds),
-                AlienFxProto::Unknown => {
-                    if self.apply_v9(leds).is_ok() {
+                AlienFxProto::Unknown => match self.apply_v9(leds) {
+                    Ok(()) => {
                         self.proto = AlienFxProto::V9;
-                        crate::diag::info("Alienware monitor using AlienFX v9 (193-byte)");
-                        Ok(())
-                    } else if self.apply_v6(leds).is_ok() {
-                        self.proto = AlienFxProto::V6;
-                        crate::diag::info("Alienware monitor using AlienFX v6 (65-byte)");
-                        Ok(())
-                    } else {
-                        self.apply_v4(leds)?;
-                        self.proto = AlienFxProto::V4;
-                        crate::diag::info("Alienware monitor using AlienFX v4 (34-byte)");
+                        crate::diag::info("Alienware monitor using AlienFX v9 (193-byte + login)");
                         Ok(())
                     }
-                }
+                    Err(e9) => {
+                        if self.apply_v6(leds).is_ok() {
+                            self.proto = AlienFxProto::V6;
+                            crate::diag::info("Alienware monitor using AlienFX v6 (65-byte)");
+                            Ok(())
+                        } else if self.apply_v4(leds).is_ok() {
+                            self.proto = AlienFxProto::V4;
+                            crate::diag::info("Alienware monitor using AlienFX v4 (34-byte)");
+                            Ok(())
+                        } else {
+                            Err(e9)
+                        }
+                    }
+                },
             }
         }
     }
@@ -1189,8 +1348,8 @@ mod tests {
         let expected_crc = razer_frame[3..89].iter().fold(0u8, |acc, &b| acc ^ b);
         assert_eq!(razer_frame[89], expected_crc);
 
-        // AlienFX v9 monitor packet (193-byte, verified against real QD-OLED wire dump)
-        let aw9_pkt = build_alienfx_v9_color_packet(0x0B, Rgb::new(0x33, 0xBB, 0xFF));
+        // AlienFX v9 monitor packet (193-byte, AW3423DWF brightness=0x64 and AW2725QF brightness=0xFF)
+        let aw9_pkt = build_alienfx_v9_color_packet(0x0B, Rgb::new(0x33, 0xBB, 0xFF), 0x64);
         assert_eq!(aw9_pkt[0], 0x00);
         assert_eq!(aw9_pkt[1], 0x40);
         assert_eq!(aw9_pkt[2], 0xC6);
@@ -1200,6 +1359,22 @@ mod tests {
         assert_eq!(
             &aw9_pkt[0x41..=0x4A],
             &[0x51, 0x87, 0xD0, 0x04, 0x0B, 0x33, 0xBB, 0xFF, 0x64, 0x74]
+        );
+        let aw27_pkt = build_alienfx_v9_color_packet(0x07, Rgb::new(0xFF, 0x00, 0x80), 0xFF);
+        assert_eq!(
+            &aw27_pkt[0x41..=0x4A],
+            &[
+                0x51,
+                0x87,
+                0xD0,
+                0x04,
+                0x07,
+                0xFF,
+                0x00,
+                0x80,
+                0xFF,
+                0x6E ^ 0x51 ^ 0x87 ^ 0xD0 ^ 0x04 ^ 0x07 ^ 0xFF ^ 0x80 ^ 0xFF,
+            ]
         );
 
         // AlienFX v6 monitor packet (65-byte 0xFF-padded + checksum)
