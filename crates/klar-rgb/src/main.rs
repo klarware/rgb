@@ -39,6 +39,10 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 30)]
     leds: usize,
 
+    /// Start hidden in the system tray (used by Windows auto-start)
+    #[arg(long)]
+    minimized: bool,
+
     /// Custom directory for `.rhai` scripts
     #[arg(long, value_name = "DIR")]
     scripts_dir: Option<PathBuf>,
@@ -108,6 +112,7 @@ fn main() -> ExitCode {
                 initial_script: None,
                 dry_run: cli.dry_run,
                 led_count: cli.leds,
+                start_minimized: cli.minimized,
             };
             if let Err(e) = klar_rgb_gui::run(cfg) {
                 diag::error(&format!("gui exited with error: {e}"));

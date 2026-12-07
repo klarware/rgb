@@ -3,6 +3,7 @@
 pub enum TrayEvent {
     Show,
     SwitchProfile(String),
+    ToggleAutostart,
     Quit,
 }
 
@@ -42,6 +43,7 @@ mod imp {
 
     const ID_SHOW: usize = 1001;
     const ID_QUIT: usize = 1002;
+    const ID_AUTOSTART: usize = 1003;
     const ID_PROFILE_BASE: usize = 2000;
     const TRAY_UID: u32 = 1;
 
@@ -49,6 +51,7 @@ mod imp {
     struct TrayShared {
         profiles: Vec<String>,
         active_profile: Option<String>,
+        autostart: bool,
         events: VecDeque<TrayEvent>,
     }
 
@@ -216,9 +219,9 @@ mod imp {
                 if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK {
                     push_event(TrayEvent::Show);
                 } else if evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU {
-                    let (profiles, active_profile) = shared()
+                    let (profiles, active_profile, autostart) = shared()
                         .lock()
-                        .map(|g| (g.profiles.clone(), g.active_profile.clone()))
+                        .map(|g| (g.profiles.clone(), g.active_profile.clone(), g.autostart))
                         .unwrap_or_default();
 
                     // SAFETY: Standard Win32 popup menu sequence on the owning tray window thread.
@@ -226,6 +229,7 @@ mod imp {
                         let menu = CreatePopupMenu();
                         if !menu.is_null() {
                             let show_txt = utf16_z("Show Klar RGB");
+                            let auto_txt = utf16_z("Start with Windows");
                             let quit_txt = utf16_z("Quit");
                             AppendMenuW(menu, MF_STRING, ID_SHOW, show_txt.as_ptr());
 
@@ -244,6 +248,12 @@ mod imp {
                             }
 
                             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                            let auto_flags = if autostart {
+                                MF_STRING | MF_CHECKED
+                            } else {
+                                MF_STRING
+                            };
+                            AppendMenuW(menu, auto_flags, ID_AUTOSTART, auto_txt.as_ptr());
                             AppendMenuW(menu, MF_STRING, ID_QUIT, quit_txt.as_ptr());
                             let mut pt = Point { x: 0, y: 0 };
                             GetCursorPos(&mut pt);
@@ -261,6 +271,8 @@ mod imp {
                             PostMessageW(hwnd, WM_NULL, 0, 0);
                             if cmd == ID_SHOW {
                                 push_event(TrayEvent::Show);
+                            } else if cmd == ID_AUTOSTART {
+                                push_event(TrayEvent::ToggleAutostart);
                             } else if cmd == ID_QUIT {
                                 push_event(TrayEvent::Quit);
                             } else if cmd >= ID_PROFILE_BASE
@@ -375,10 +387,16 @@ mod imp {
             }
         }
 
-        pub fn set_profiles(&self, profiles: Vec<String>, active_profile: Option<String>) {
+        pub fn set_menu_state(
+            &self,
+            profiles: Vec<String>,
+            active_profile: Option<String>,
+            autostart: bool,
+        ) {
             if let Ok(mut g) = shared().lock() {
                 g.profiles = profiles;
                 g.active_profile = active_profile;
+                g.autostart = autostart;
             }
         }
 
@@ -418,7 +436,13 @@ mod imp {
             None
         }
 
-        pub fn set_profiles(&self, _profiles: Vec<String>, _active_profile: Option<String>) {}
+        pub fn set_menu_state(
+            &self,
+            _profiles: Vec<String>,
+            _active_profile: Option<String>,
+            _autostart: bool,
+        ) {
+        }
 
         pub fn poll_event(&self) -> Option<TrayEvent> {
             None

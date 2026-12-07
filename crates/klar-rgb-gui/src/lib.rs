@@ -1,3 +1,4 @@
+mod autostart;
 mod tray;
 
 use std::fs;
@@ -42,6 +43,7 @@ pub struct GuiConfig {
     pub initial_script: Option<PathBuf>,
     pub dry_run: bool,
     pub led_count: usize,
+    pub start_minimized: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +65,7 @@ enum Message {
     SaveProfile,
     ApplyProfile(String),
     DeleteProfile(String),
+    ToggleAutostart,
     KeyEvent {
         key: Key,
         modified_key: Key,
@@ -187,6 +190,7 @@ struct GuiApp {
     status_msg: String,
     dry_run_only: bool,
     tray: Option<SystemTray>,
+    autostart_enabled: bool,
     profile_name_input: String,
 }
 
@@ -284,6 +288,7 @@ impl GuiApp {
             status_msg,
             dry_run_only: cfg.dry_run,
             tray: SystemTray::spawn(),
+            autostart_enabled: autostart::is_enabled(),
             profile_name_input: String::new(),
         };
 
@@ -319,9 +324,10 @@ impl GuiApp {
 
     fn sync_tray_profiles(&self) {
         if let Some(ref tray) = self.tray {
-            tray.set_profiles(
+            tray.set_menu_state(
                 self.persisted.profile_names(),
                 self.persisted.active_profile.clone(),
+                self.autostart_enabled,
             );
         }
     }
@@ -698,6 +704,23 @@ impl GuiApp {
                     self.status_msg = format!("Deleted profile: {name}");
                 }
             }
+            Message::ToggleAutostart => {
+                let target = !self.autostart_enabled;
+                match autostart::set_enabled(target) {
+                    Ok(()) => {
+                        self.autostart_enabled = target;
+                        self.sync_tray_profiles();
+                        self.status_msg = if target {
+                            "Auto-start with Windows enabled (starts in tray)".to_owned()
+                        } else {
+                            "Auto-start with Windows disabled".to_owned()
+                        };
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Auto-start error: {e}");
+                    }
+                }
+            }
             Message::KeyEvent {
                 key,
                 modified_key,
@@ -745,6 +768,7 @@ impl GuiApp {
                     return match evt {
                         TrayEvent::Show => self.update(Message::ShowFromTray),
                         TrayEvent::SwitchProfile(name) => self.apply_profile(&name),
+                        TrayEvent::ToggleAutostart => self.update(Message::ToggleAutostart),
                         TrayEvent::Quit => self.update(Message::ExitApp),
                     };
                 }
@@ -829,6 +853,21 @@ impl GuiApp {
                 text(format!("Pace: {pace_label}")).size(12).color(FG_MUTED),
                 horizontal_space(),
                 text(&self.status_msg).size(11).color(FG_MUTED),
+                if autostart::is_supported() {
+                    let label = if self.autostart_enabled {
+                        "Auto-start: On"
+                    } else {
+                        "Auto-start: Off"
+                    };
+                    let bg = if self.autostart_enabled {
+                        BG_OK
+                    } else {
+                        BG_CHROME
+                    };
+                    Element::from(toolbar_button(label, bg, Message::ToggleAutostart))
+                } else {
+                    Element::from(horizontal_space().width(Length::Fixed(0.0)))
+                },
                 if self.tray.is_some() {
                     Element::from(toolbar_button("Tray", BG_CHROME, Message::HideToTray))
                 } else {
@@ -1170,11 +1209,13 @@ fn fast_exit() -> Task<Message> {
 /// Launch the cross-platform `iced` GUI frontend.
 pub fn run(cfg: GuiConfig) -> iced::Result {
     let icon = window::icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
+    let visible = !cfg.start_minimized;
     iced::application(GuiApp::title, GuiApp::update, GuiApp::view)
         .subscription(GuiApp::subscription)
         .theme(|_| Theme::Dark)
         .window(window::Settings {
             icon,
+            visible,
             exit_on_close_request: false,
             ..window::Settings::default()
         })
@@ -1194,6 +1235,7 @@ mod tests {
             initial_script: None,
             dry_run: true,
             led_count: 10,
+            start_minimized: false,
         });
         assert!(!app.scripts.is_empty());
         assert!(app.active_slot().script_error.is_none());
@@ -1217,6 +1259,7 @@ mod tests {
                 initial_script: None,
                 dry_run: true,
                 led_count: 10,
+                start_minimized: false,
             });
             let target = app.scripts.last().unwrap().clone();
             let _ = app.update(Message::SelectScript(target.clone()));
@@ -1233,6 +1276,7 @@ mod tests {
             initial_script: None,
             dry_run: true,
             led_count: 10,
+            start_minimized: false,
         });
         assert_eq!(app2.active_slot().script_path, Some(chosen_script));
         assert_eq!(app2.active_slot().led_count, 17);
@@ -1248,6 +1292,7 @@ mod tests {
             initial_script: None,
             dry_run: true,
             led_count: 10,
+            start_minimized: false,
         });
         let first = app.scripts.first().unwrap().clone();
         let last = app.scripts.last().unwrap().clone();
