@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rhai::{AST, Dynamic, Engine, Scope};
@@ -79,19 +80,22 @@ pub fn list_scripts(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn shared_engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(build_engine)
+}
+
 /// Compiled Rhai lighting script with a sandboxed execution budget.
 pub struct ScriptRunner {
-    engine: Engine,
     ast: AST,
 }
 
 impl ScriptRunner {
     pub fn compile(source: &str) -> Result<Self, CoreError> {
-        let engine = build_engine();
-        let ast = engine
+        let ast = shared_engine()
             .compile(source)
             .map_err(|e| CoreError::ScriptCompile(e.to_string()))?;
-        Ok(Self { engine, ast })
+        Ok(Self { ast })
     }
 
     /// Invoke `fn tick(t, leds)` for the given elapsed time `t` in seconds.
@@ -103,8 +107,7 @@ impl ScriptRunner {
     pub fn tick(&self, t: f64, leds: &LedStrip) -> Result<Option<Duration>, CoreError> {
         let mut scope = Scope::new();
         scope.push_constant("PI", std::f64::consts::PI);
-        let ret = self
-            .engine
+        let ret = shared_engine()
             .call_fn::<Dynamic>(&mut scope, &self.ast, "tick", (t, leds.clone()))
             .map_err(|e| CoreError::ScriptRuntime(e.to_string()))?;
 

@@ -121,6 +121,20 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+
+    /// Ask Windows to trim unused GUI pages from the working set when hidden to the tray.
+    pub fn trim_working_set() {
+        // SAFETY: Standard Win32 hint with current process pseudo-handle and (-1, -1) trim sentinel.
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
     }
 
     #[link(name = "user32")]
@@ -429,6 +443,8 @@ mod imp {
 mod imp {
     use super::TrayEvent;
 
+    pub fn trim_working_set() {}
+
     pub struct SystemTray;
 
     impl SystemTray {
@@ -452,4 +468,4 @@ mod imp {
     }
 }
 
-pub use imp::SystemTray;
+pub use imp::{SystemTray, trim_working_set};

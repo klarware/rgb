@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use tray::{SystemTray, TrayEvent};
+use tray::{SystemTray, TrayEvent, trim_working_set};
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
@@ -345,6 +345,9 @@ impl GuiApp {
         }
         app.load_editor_from_selected_slot();
         app.sync_tray_profiles();
+        if cfg.start_minimized {
+            trim_working_set();
+        }
 
         (app, Task::batch(tasks))
     }
@@ -892,6 +895,7 @@ impl GuiApp {
             Message::HideToTray => {
                 if self.tray.is_some() {
                     klar_rgb_core::diag::info("window hidden to tray");
+                    trim_working_set();
                     return window::get_latest()
                         .and_then(|id| window::change_mode(id, window::Mode::Hidden));
                 }
