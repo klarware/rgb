@@ -23,7 +23,6 @@ mod imp {
     const WM_CLOSE: u32 = 0x0010;
     const WM_CONTEXTMENU: u32 = 0x007B;
     const WM_LBUTTONUP: u32 = 0x0202;
-    const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_APP: u32 = 0x8000;
     const WM_TRAYICON: u32 = WM_APP + 1;
@@ -216,7 +215,7 @@ mod imp {
         match msg {
             WM_TRAYICON => {
                 let evt = (lparam as u32) & 0xFFFF;
-                if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK {
+                if evt == WM_LBUTTONUP {
                     push_event(TrayEvent::Show);
                 } else if evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU {
                     let (profiles, active_profile, autostart) = shared()
@@ -242,7 +241,8 @@ mod imp {
                                     } else {
                                         MF_STRING
                                     };
-                                    let label = utf16_z(name);
+                                    let escaped = name.replace('&', "&&");
+                                    let label = utf16_z(&escaped);
                                     AppendMenuW(menu, flags, ID_PROFILE_BASE + i, label.as_ptr());
                                 }
                             }

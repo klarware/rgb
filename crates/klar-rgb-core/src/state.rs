@@ -118,7 +118,7 @@ impl AppState {
     }
 
     pub fn add_schedule(&mut self, hour: u8, minute: u8, profile: &str) -> bool {
-        if !self.profiles.contains_key(profile) {
+        if hour >= 24 || minute >= 60 || !self.profiles.contains_key(profile) {
             return false;
         }
         self.schedules

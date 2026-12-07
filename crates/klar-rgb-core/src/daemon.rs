@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -293,9 +293,11 @@ impl RgbDaemonCore {
             persisted.profiles.len(),
             persisted.active_profile,
             persisted.schedules.len(),
-            scheduler
-                .effective()
-                .map(|e| format!("{}->{}", e.time_label(), e.profile)),
+            scheduler.effective(&persisted.schedules).map(|e| format!(
+                "{}->{}",
+                e.time_label(),
+                e.profile
+            )),
         ));
 
         let mut core = Self {
@@ -542,12 +544,33 @@ impl RgbDaemonCore {
                 if self.dry_run_only {
                     self.status_msg = "Dry Run mode (hardware scan disabled)".to_owned();
                 } else {
-                    let existing_ids: Vec<String> =
-                        self.slots.iter().map(|s| s.info.id.clone()).collect();
+                    let detected = list_hid_devices();
                     let default_script = list_scripts(&self.scripts_dir).into_iter().next();
                     let start_time = self.start_time;
                     let mut added = 0usize;
-                    for dev in list_hid_devices() {
+                    let mut reconnected = 0usize;
+
+                    // Reconnect existing slots that failed at startup or errored after unplug/replug
+                    for slot in &mut self.slots {
+                        if slot.info.is_dry_run {
+                            continue;
+                        }
+                        let needs_reconnect = slot.worker.is_none()
+                            || slot
+                                .worker
+                                .as_ref()
+                                .is_some_and(|w| w.last_error().is_some());
+                        if needs_reconnect && detected.iter().any(|d| d.id == slot.info.id) {
+                            slot.worker = None;
+                            if slot.ensure_connected(start_time).is_ok() {
+                                reconnected += 1;
+                            }
+                        }
+                    }
+
+                    let existing_ids: Vec<String> =
+                        self.slots.iter().map(|s| s.info.id.clone()).collect();
+                    for dev in detected {
                         if !existing_ids.contains(&dev.id) {
                             let saved = self.persisted.devices.get(&dev.id);
                             let count = saved
@@ -569,7 +592,7 @@ impl RgbDaemonCore {
                         }
                     }
                     self.status_msg = format!(
-                        "{} HID device(s) total ({added} new)",
+                        "{} HID device(s) total ({added} new, {reconnected} reconnected)",
                         self.slots.len().saturating_sub(1)
                     );
                 }
@@ -640,6 +663,7 @@ pub struct DaemonServer {
     addr_path: PathBuf,
     core: Arc<Mutex<RgbDaemonCore>>,
     stop: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     rpc_thread: Option<JoinHandle<()>>,
     housekeeping_thread: Option<JoinHandle<()>>,
 }
@@ -649,7 +673,60 @@ impl DaemonServer {
         let addr_path = default_addr_path(&cfg.scripts_dir);
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
+
+        // Initialize all hardware workers BEFORE publishing `daemon.addr` so clients never race startup
+        let core = Arc::new(Mutex::new(RgbDaemonCore::new(cfg)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let rpc_core = Arc::clone(&core);
+        let rpc_stop = Arc::clone(&stop);
+        let rpc_sig = Arc::clone(&stop_signal);
+        let rpc_thread = thread::Builder::new()
+            .name("klar-rgb-rpc".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if rpc_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Ok(stream) = incoming
+                        && handle_rpc_connection(stream, &rpc_core)
+                    {
+                        rpc_stop.store(true, Ordering::Release);
+                        let (lock, cvar) = &*rpc_sig;
+                        if let Ok(mut g) = lock.lock() {
+                            *g = true;
+                            cvar.notify_all();
+                        }
+                        break;
+                    }
+                }
+            })
+            .map_err(CoreError::Io)?;
+
+        let hk_core = Arc::clone(&core);
+        let hk_stop = Arc::clone(&stop);
+        let hk_sig = Arc::clone(&stop_signal);
+        let housekeeping_thread = thread::Builder::new()
+            .name("klar-rgb-housekeep".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*hk_sig;
+                while !hk_stop.load(Ordering::Acquire) {
+                    if let Ok(guard) = lock.lock() {
+                        if *guard {
+                            break;
+                        }
+                        let _ = cvar.wait_timeout(guard, Duration::from_secs(1));
+                    }
+                    if hk_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Ok(mut guard) = hk_core.lock() {
+                        guard.tick_housekeeping();
+                    }
+                }
+            })
+            .map_err(CoreError::Io)?;
 
         if let Some(parent) = addr_path.parent()
             && !parent.as_os_str().is_empty()
@@ -659,57 +736,12 @@ impl DaemonServer {
         fs::write(&addr_path, addr.to_string())?;
         crate::diag::info(&format!("daemon RPC listening on {addr}"));
 
-        let core = Arc::new(Mutex::new(RgbDaemonCore::new(cfg)));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let rpc_core = Arc::clone(&core);
-        let rpc_stop = Arc::clone(&stop);
-        let rpc_thread = thread::Builder::new()
-            .name("klar-rgb-rpc".to_owned())
-            .spawn(move || {
-                while !rpc_stop.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            if handle_rpc_connection(stream, &rpc_core) {
-                                rpc_stop.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(15));
-                        }
-                        Err(_) => {
-                            thread::sleep(Duration::from_millis(50));
-                        }
-                    }
-                }
-            })
-            .map_err(CoreError::Io)?;
-
-        let hk_core = Arc::clone(&core);
-        let hk_stop = Arc::clone(&stop);
-        let housekeeping_thread = thread::Builder::new()
-            .name("klar-rgb-housekeep".to_owned())
-            .spawn(move || {
-                while !hk_stop.load(Ordering::Acquire) {
-                    for _ in 0..10 {
-                        if hk_stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    if let Ok(mut guard) = hk_core.lock() {
-                        guard.tick_housekeeping();
-                    }
-                }
-            })
-            .map_err(CoreError::Io)?;
-
         Ok(Self {
             addr,
             addr_path,
             core,
             stop,
+            stop_signal,
             rpc_thread: Some(rpc_thread),
             housekeeping_thread: Some(housekeeping_thread),
         })
@@ -725,6 +757,13 @@ impl DaemonServer {
 
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.stop_signal;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cvar.notify_all();
+        }
+        // Unblock the blocking TcpListener::accept() immediately
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
     }
 
     pub fn profiles_and_active(&self) -> (Vec<String>, Option<String>) {
@@ -743,14 +782,20 @@ impl DaemonServer {
 
 impl Drop for DaemonServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.request_stop();
         if let Some(h) = self.rpc_thread.take() {
             let _ = h.join();
         }
         if let Some(h) = self.housekeeping_thread.take() {
             let _ = h.join();
         }
-        let _ = fs::remove_file(&self.addr_path);
+        // Only remove daemon.addr if it still points to this daemon instance
+        if fs::read_to_string(&self.addr_path)
+            .ok()
+            .is_some_and(|s| s.trim() == self.addr.to_string())
+        {
+            let _ = fs::remove_file(&self.addr_path);
+        }
     }
 }
 

@@ -200,9 +200,11 @@ pub struct AlienwareMonitorDevice {
 
 impl AlienwareMonitorDevice {
     pub fn open(vid: u16, pid: u16) -> Result<Self, CoreError> {
-        let target = enumerate_hid()
-            .into_iter()
-            .find(|d| d.vid == vid && d.pid == pid)
+        let devices = enumerate_hid();
+        let target = devices
+            .iter()
+            .find(|d| d.vid == vid && d.pid == pid && d.usage_page == 0xFFDA)
+            .or_else(|| devices.iter().find(|d| d.vid == vid && d.pid == pid))
             .ok_or_else(|| CoreError::DeviceNotFound(format!("{vid:04X}:{pid:04X}")))?;
         let product = alienware_monitor_name(pid, target.product.as_deref()).to_owned();
         let mut transport = open_hid(&target.path)?;

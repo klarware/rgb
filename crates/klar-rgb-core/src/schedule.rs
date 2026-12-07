@@ -49,40 +49,72 @@ pub fn active_schedule_at(
         .or_else(|| schedules.iter().max_by_key(|e| (e.hour, e.minute)))
 }
 
-/// Stateful transition tracker that fires only when the effective scheduled rule changes,
-/// so manual profile switches between scheduled boundaries are never overwritten.
+/// Stateful transition tracker that fires only when a scheduled boundary is crossed
+/// (including single-rule schedules and sleep/wake catch-up), so manual profile switches
+/// between scheduled boundaries are never overwritten.
 #[derive(Debug, Default)]
 pub struct ProfileScheduler {
-    last_effective: Option<ScheduleEntry>,
+    last_hm: Option<(u8, u8)>,
 }
 
 impl ProfileScheduler {
-    /// Seed with the currently effective rule at startup so launching the app does not
+    /// Seed with the current local time at startup so launching the app does not
     /// immediately override the user's restored profile.
-    pub fn new_seeded(schedules: &[ScheduleEntry], now: Option<(u8, u8)>) -> Self {
-        let last_effective = now.and_then(|(h, m)| active_schedule_at(schedules, h, m).cloned());
-        Self { last_effective }
+    pub fn new_seeded(_schedules: &[ScheduleEntry], now: Option<(u8, u8)>) -> Self {
+        Self { last_hm: now }
     }
 
-    /// Currently seeded effective rule (for diagnostic logging).
-    pub fn effective(&self) -> Option<&ScheduleEntry> {
-        self.last_effective.as_ref()
+    /// Currently effective rule for diagnostic logging.
+    pub fn effective<'a>(&self, schedules: &'a [ScheduleEntry]) -> Option<&'a ScheduleEntry> {
+        let (h, m) = self.last_hm?;
+        active_schedule_at(schedules, h, m)
     }
 
     /// Re-seed after the user edits the schedule list.
-    pub fn resync(&mut self, schedules: &[ScheduleEntry], now: Option<(u8, u8)>) {
-        self.last_effective = now.and_then(|(h, m)| active_schedule_at(schedules, h, m).cloned());
+    pub fn resync(&mut self, _schedules: &[ScheduleEntry], now: Option<(u8, u8)>) {
+        self.last_hm = now;
     }
 
-    /// Check the current local `(hour, minute)`. Returns `Some(profile_name)` only when
-    /// a new scheduled boundary has been crossed (including after sleep/wake catch-up).
+    /// Check the current local `(hour, minute)`. Returns `Some(profile_name)` when one or
+    /// more scheduled boundaries were crossed since the last poll (including midnight wrap
+    /// and wake-from-sleep catch-up), even when only a single schedule rule exists.
     pub fn poll(&mut self, schedules: &[ScheduleEntry], now: (u8, u8)) -> Option<String> {
-        let current = active_schedule_at(schedules, now.0, now.1);
-        if current == self.last_effective.as_ref() {
+        let Some(prev) = self.last_hm else {
+            self.last_hm = Some(now);
+            return None;
+        };
+        if prev == now || schedules.is_empty() {
             return None;
         }
-        self.last_effective = current.cloned();
-        current.map(|e| e.profile.clone())
+        self.last_hm = Some(now);
+
+        let prev_min = u16::from(prev.0) * 60 + u16::from(prev.1);
+        let now_min = u16::from(now.0) * 60 + u16::from(now.1);
+
+        // Find any rule strictly in the half-open interval (prev_min, now_min] (mod 1440),
+        // picking the one closest to `now_min` (handles sleep/wake skipping multiple rules).
+        schedules
+            .iter()
+            .filter_map(|e| {
+                let rule_min = u16::from(e.hour) * 60 + u16::from(e.minute);
+                let dist_from_prev = if rule_min > prev_min {
+                    rule_min - prev_min
+                } else {
+                    1440 - prev_min + rule_min
+                };
+                let elapsed = if now_min > prev_min {
+                    now_min - prev_min
+                } else {
+                    1440 - prev_min + now_min
+                };
+                if dist_from_prev <= elapsed {
+                    Some((dist_from_prev, e))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(dist, _)| *dist)
+            .map(|(_, e)| e.profile.clone())
     }
 }
 
@@ -219,5 +251,18 @@ mod tests {
         // Waking from sleep at 08:15 catches up to 07:30 -> Work
         assert_eq!(sched.poll(&rules, (8, 15)), Some("Work".to_owned()));
         assert_eq!(sched.poll(&rules, (8, 16)), None);
+    }
+
+    #[test]
+    fn single_rule_scheduler_fires_daily_at_boundary() {
+        let rules = vec![entry(23, 0, "Off")];
+        let mut sched = ProfileScheduler::new_seeded(&rules, Some((22, 59)));
+        assert_eq!(sched.poll(&rules, (22, 59)), None);
+        assert_eq!(sched.poll(&rules, (23, 0)), Some("Off".to_owned()));
+        assert_eq!(sched.poll(&rules, (23, 1)), None);
+        // Midnight wrap -> still doesn't fire until next 23:00
+        assert_eq!(sched.poll(&rules, (0, 30)), None);
+        assert_eq!(sched.poll(&rules, (22, 59)), None);
+        assert_eq!(sched.poll(&rules, (23, 0)), Some("Off".to_owned()));
     }
 }

@@ -50,6 +50,7 @@ pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let tray = SystemTray::spawn();
     let mut autostart_enabled = autostart::is_enabled();
     let mut last_menu: Option<(Vec<String>, Option<String>, bool)> = None;
+    let mut gui_child: Option<std::process::Child> = None;
 
     klar_rgb_core::diag::info(&format!(
         "tray daemon started: addr={}, tray={}, autostart={}",
@@ -59,6 +60,14 @@ pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
     ));
 
     while !server.is_stopped() {
+        // Reap GUI child if it exited
+        if let Some(ref mut child) = gui_child
+            && child.try_wait().ok().flatten().is_some()
+        {
+            gui_child = None;
+        }
+        autostart_enabled = autostart::is_enabled();
+
         if let Some(ref t) = tray {
             let (profiles, active) = server.profiles_and_active();
             let menu_state = (profiles, active, autostart_enabled);
@@ -69,11 +78,17 @@ pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
             while let Some(evt) = t.poll_event() {
                 match evt {
                     TrayEvent::Show => {
+                        if gui_child.is_some() {
+                            klar_rgb_core::diag::info("tray: GUI client already open");
+                            continue;
+                        }
                         klar_rgb_core::diag::info("tray: launching GUI client");
                         if let Ok(exe) = std::env::current_exe() {
                             let mut cmd = Command::new(exe);
                             cmd.arg("--scripts-dir").arg(&scripts_dir);
-                            let _ = cmd.spawn();
+                            if let Ok(child) = cmd.spawn() {
+                                gui_child = Some(child);
+                            }
                         }
                     }
                     TrayEvent::SwitchProfile(name) => {
@@ -115,6 +130,7 @@ pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
 #[derive(Debug, Clone)]
 enum Message {
     PreviewTick,
+    SnapshotReceived(Result<DaemonSnapshot, String>),
     SelectScript(PathBuf),
     NewScript,
     RescanDevices,
@@ -152,6 +168,8 @@ struct GuiApp {
     autostart_enabled: bool,
     profile_name_input: String,
     schedule_time_input: String,
+    poll_in_flight: bool,
+    consecutive_rpc_errors: u32,
 }
 
 impl GuiApp {
@@ -178,6 +196,8 @@ impl GuiApp {
             autostart_enabled: autostart::is_enabled(),
             profile_name_input: String::new(),
             schedule_time_input: String::new(),
+            poll_in_flight: false,
+            consecutive_rpc_errors: 0,
         };
         app.sync_editor_to_selected(true);
         (app, Task::none())
@@ -236,7 +256,15 @@ impl GuiApp {
         let Some(slot) = self.active_slot() else {
             return "Klar RGB".to_owned();
         };
-        let script = slot.script_label();
+        let script = if self.dirty {
+            self.loaded_script_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| slot.script_label())
+        } else {
+            slot.script_label()
+        };
         let star = if self.dirty { "*" } else { "" };
         format!("{star}{script} ({}) — Klar RGB", slot.name)
     }
@@ -244,9 +272,41 @@ impl GuiApp {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PreviewTick => {
-                if let Ok(RpcResponse::Snapshot(s)) = self.client.call(&RpcRequest::GetSnapshot) {
-                    self.snap = s;
-                    self.sync_editor_to_selected(false);
+                if self.poll_in_flight {
+                    return Task::none();
+                }
+                self.poll_in_flight = true;
+                let client = self.client.clone();
+                return Task::perform(
+                    async move {
+                        match client
+                            .call_with_timeout(&RpcRequest::GetSnapshot, Duration::from_millis(400))
+                        {
+                            Ok(RpcResponse::Snapshot(s)) => Ok(s),
+                            Ok(RpcResponse::Err { message }) => Err(message),
+                            Ok(RpcResponse::Pong) => Err("unexpected pong".to_owned()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                    Message::SnapshotReceived,
+                );
+            }
+            Message::SnapshotReceived(res) => {
+                self.poll_in_flight = false;
+                match res {
+                    Ok(s) => {
+                        self.consecutive_rpc_errors = 0;
+                        self.snap = s;
+                        self.sync_editor_to_selected(false);
+                    }
+                    Err(e) => {
+                        self.consecutive_rpc_errors = self.consecutive_rpc_errors.saturating_add(1);
+                        self.status_override = Some(format!("Daemon disconnected: {e}"));
+                        // If daemon was shut down (e.g. Quit from tray), close GUI cleanly instead of hanging
+                        if self.consecutive_rpc_errors >= 3 {
+                            return fast_exit();
+                        }
+                    }
                 }
             }
             Message::SelectScript(path) => {
@@ -293,8 +353,13 @@ impl GuiApp {
             }
             Message::SaveAndReload => {
                 let src = self.editor_content.text();
-                let active_path = self.active_slot().and_then(|s| s.script_path.clone());
-                if let Some(path) = active_path {
+                // Always save back to the file that was actually loaded into the editor
+                // (never overwrite a different script if a schedule/tray profile switch occurred!)
+                let target_path = self
+                    .loaded_script_path
+                    .clone()
+                    .or_else(|| self.active_slot().and_then(|s| s.script_path.clone()));
+                if let Some(path) = target_path {
                     if let Err(e) = fs::write(&path, &src) {
                         self.status_override = Some(format!("Save failed: {e}"));
                         return Task::none();
@@ -951,5 +1016,52 @@ mod tests {
         // Delete Work
         let _ = app.update(Message::DeleteProfile("Work".to_owned()));
         assert_eq!(app.snap.profiles, vec!["Gaming".to_owned()]);
+    }
+
+    #[test]
+    fn dirty_editor_saves_to_loaded_script_even_after_external_profile_switch() {
+        let dir = TempDir::new().unwrap();
+        let scripts_dir = dir.path().join("scripts");
+        let server = DaemonServer::start(DaemonConfig {
+            scripts_dir: scripts_dir.clone(),
+            dry_run: true,
+            led_count: 10,
+        })
+        .unwrap();
+
+        let (mut app, _task) = GuiApp::new(GuiClientConfig {
+            client: RpcClient::new(server.addr()),
+            scripts_dir,
+        });
+        let script_a = app.scripts.first().unwrap().clone();
+        let script_b = app.scripts.last().unwrap().clone();
+        let orig_b = fs::read_to_string(&script_b).unwrap();
+
+        // Save profile B pointing to script_b
+        let _ = app.update(Message::SelectScript(script_b.clone()));
+        let _ = app.update(Message::ProfileNameChanged("ProfB".to_owned()));
+        let _ = app.update(Message::SaveProfile);
+
+        // Switch to script_a and make a dirty edit in the editor
+        let _ = app.update(Message::SelectScript(script_a.clone()));
+        app.editor_content =
+            text_editor::Content::with_text("// edited A\nfn tick(t, leds) { 0.0 }\n");
+        app.dirty = true;
+
+        // External profile switch from tray/schedule changes daemon active script to script_b
+        server.apply_profile("ProfB", "schedule");
+        let RpcResponse::Snapshot(snap) = app.client.call(&RpcRequest::GetSnapshot).unwrap() else {
+            panic!("expected snapshot");
+        };
+        let _ = app.update(Message::SnapshotReceived(Ok(snap)));
+
+        // Ctrl+S must write to script_a (loaded_script_path), NEVER overwrite script_b!
+        let _ = app.update(Message::SaveAndReload);
+        assert!(
+            fs::read_to_string(&script_a)
+                .unwrap()
+                .contains("// edited A")
+        );
+        assert_eq!(fs::read_to_string(&script_b).unwrap(), orig_b);
     }
 }

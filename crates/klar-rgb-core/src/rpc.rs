@@ -119,7 +119,8 @@ pub fn default_addr_path(scripts_dir: &Path) -> PathBuf {
 }
 
 pub fn read_daemon_addr(addr_path: &Path) -> Option<SocketAddr> {
-    fs::read_to_string(addr_path).ok()?.trim().parse().ok()
+    let addr: SocketAddr = fs::read_to_string(addr_path).ok()?.trim().parse().ok()?;
+    addr.ip().is_loopback().then_some(addr)
 }
 
 /// Thin synchronous JSON-lines RPC client (connects per request over loopback — <0.2ms).

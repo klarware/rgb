@@ -30,7 +30,11 @@ impl HidDriver for AsusAuraDriver {
         if dev.vid != ASUS_VID || !ASUS_AURA_USB_PIDS.contains(&dev.pid) {
             return None;
         }
-        let is_aura_iface = dev.usage_page == 0xFF72 || dev.interface == 2 || dev.interface < 0;
+        // Windows exposes usage_page 0xFF72 (or interface 2); Linux hidraw leaves usage_page=0
+        let is_aura_iface = dev.usage_page == 0xFF72
+            || dev.interface == 2
+            || dev.interface < 0
+            || dev.usage_page == 0;
         if !is_aura_iface {
             return None;
         }
