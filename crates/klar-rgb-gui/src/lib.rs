@@ -10,14 +10,13 @@ use tray::{SystemTray, TrayEvent, trim_working_set};
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::canvas::{self, Geometry, Path, Program};
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, row, scrollable, text,
     text_editor, text_input, vertical_rule,
 };
 use iced::{
-    Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Size,
-    Subscription, Task, Theme, mouse, time, window,
+    Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme, time,
+    window,
 };
 use klar_rgb_core::{
     AppState, AsyncRgbWorker, DeviceInfo, DeviceKind, DeviceState, DryRunDevice, ProfileScheduler,
@@ -970,16 +969,56 @@ impl GuiApp {
             ..container::Style::default()
         });
 
+        let n = slot.preview.len();
+        let (dot_size, dot_gap) = if n <= 24 {
+            (22.0_f32, 8.0_f32)
+        } else if n <= 48 {
+            (14.0_f32, 4.0_f32)
+        } else {
+            (7.0_f32, 2.0_f32)
+        };
+        let mut led_row = row![].spacing(dot_gap).align_y(Alignment::Center);
+        for px in &slot.preview {
+            let color = Color::from_rgb8(px.r, px.g, px.b);
+            let dot = container(
+                horizontal_space()
+                    .width(Length::Fixed(dot_size))
+                    .height(Length::Fixed(dot_size)),
+            )
+            .style(move |_theme| container::Style {
+                background: Some(Background::Color(color)),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+                    width: 1.0,
+                    radius: (dot_size * 0.5).into(),
+                },
+                ..container::Style::default()
+            });
+            led_row = led_row.push(dot);
+        }
+
         let preview_canvas = container(
-            canvas::Canvas::new(LedPreviewCanvas {
-                leds: &slot.preview,
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(72.0)),
+            container(led_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.08, 0.085, 0.095))),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
         )
         .width(Length::Fill)
+        .height(Length::Fixed(72.0))
+        .padding([8, 10])
         .style(|_theme| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.08, 0.085, 0.095))),
+            background: Some(Background::Color(BG_CHROME)),
             ..container::Style::default()
         });
 
@@ -1150,82 +1189,26 @@ impl GuiApp {
             ..container::Style::default()
         });
 
-        column![
-            toolbar,
-            horizontal_rule(1),
-            preview_canvas,
-            horizontal_rule(1),
-            body,
-            horizontal_rule(1),
-            status_bar,
-        ]
+        container(
+            column![
+                toolbar,
+                horizontal_rule(1),
+                preview_canvas,
+                horizontal_rule(1),
+                body,
+                horizontal_rule(1),
+                status_bar,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_CHROME)),
+            ..container::Style::default()
+        })
         .into()
-    }
-}
-
-struct LedPreviewCanvas<'a> {
-    leds: &'a [Rgb],
-}
-
-impl<'a> Program<Message> for LedPreviewCanvas<'a> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        // Always fill the full canvas bounds so tiny-skia damage tracking never leaves stale pixels
-        // when switching between devices with different LED counts.
-        frame.fill_rectangle(
-            Point::ORIGIN,
-            bounds.size(),
-            Color::from_rgb(0.08, 0.085, 0.095),
-        );
-        let n = self.leds.len();
-        if n == 0 {
-            return vec![frame.into_geometry()];
-        }
-        let pad_x = 24.0_f32;
-        let usable_w = (bounds.width - pad_x * 2.0).max(1.0);
-        let step = usable_w / n as f32;
-        let radius = (step * 0.36).clamp(4.0, 14.0);
-        let cy = bounds.height * 0.5;
-
-        for (i, px) in self.leds.iter().enumerate() {
-            let cx = pad_x + (i as f32 + 0.5) * step;
-            let color = Color::from_rgb8(px.r, px.g, px.b);
-            let glow = Color { a: 0.28, ..color };
-            frame.fill(&Path::circle(Point::new(cx, cy), radius * 1.45), glow);
-            frame.fill(&Path::circle(Point::new(cx, cy), radius), color);
-            frame.stroke(
-                &Path::circle(Point::new(cx, cy), radius),
-                canvas::Stroke::default()
-                    .with_width(1.0)
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.18)),
-            );
-        }
-
-        frame.stroke(
-            &Path::rectangle(
-                Point::new(8.0, 8.0),
-                Size::new(
-                    (bounds.width - 16.0).max(1.0),
-                    (bounds.height - 16.0).max(1.0),
-                ),
-            ),
-            canvas::Stroke::default()
-                .with_width(1.0)
-                .with_color(BORDER_SUBTLE),
-        );
-
-        vec![frame.into_geometry()]
     }
 }
 
