@@ -16,82 +16,11 @@ const MAX_TICK_SECS: f64 = 60.0;
 /// `tick(t, leds)` can return the delay in seconds until the next tick (e.g. `1.0 / 30.0`),
 /// or `0.0` for static frames (zero CPU/USB traffic until reloaded).
 pub const STARTER_SCRIPTS: &[(&str, &str)] = &[
-    (
-        "rainbow.rhai",
-        r#"// Smooth rainbow wave across all LEDs
-// Return seconds until next tick (e.g. 1.0 / 30.0 for 30 FPS)
-fn tick(t, leds) {
-    let n = leds.len();
-    for i in 0..n {
-        let hue = (t * 60.0 + i * 14.0) % 360.0;
-        leds.set_hsv(i, hue, 1.0, 0.75);
-    }
-    1.0 / 30.0
-}
-"#,
-    ),
-    (
-        "breathe.rhai",
-        r#"// Soft cyan breathing glow (25 FPS)
-fn tick(t, leds) {
-    let v = 0.15 + 0.65 * (0.5 + 0.5 * sin(t * 2.0));
-    leds.fill_hsv(195.0, 0.85, v);
-    0.04
-}
-"#,
-    ),
-    (
-        "comet.rhai",
-        r#"// Multi-color chasing comets with smooth tails (40 FPS)
-fn tick(t, leds) {
-    let n = leds.len();
-    if n == 0 { return 0.0; }
-    let comets = 3;
-    let tail = n / 4.0;
-    if tail < 2.5 { tail = 2.5; }
-    if tail > 7.0 { tail = 7.0; }
-    let base_head = (t * 12.0) % n;
-
-    for i in 0..n {
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        for c in 0..comets {
-            let head = (base_head + (c * n) / comets) % n;
-            let d = (head - i + n) % n;
-            if d < tail {
-                let f = 1.0 - d / tail;
-                let v = f * f * 0.9;
-                let hue = (c * 120.0 + t * 20.0) % 360.0;
-                r += hsv_r(hue, 0.95, v);
-                g += hsv_g(hue, 0.95, v);
-                b += hsv_b(hue, 0.95, v);
-            }
-        }
-        leds.set(i, r, g, b);
-    }
-    1.0 / 40.0
-}
-"#,
-    ),
-    (
-        "solid.rhai",
-        r#"// Clean warm white static light (returns 0.0 = static, no further ticks)
-fn tick(t, leds) {
-    leds.fill(255, 210, 165);
-    0.0
-}
-"#,
-    ),
-    (
-        "off.rhai",
-        r#"// Turn all LEDs off (returns 0.0 = static)
-fn tick(t, leds) {
-    leds.clear();
-    0.0
-}
-"#,
-    ),
+    ("rainbow.rhai", include_str!("../scripts/rainbow.rhai")),
+    ("breathe.rhai", include_str!("../scripts/breathe.rhai")),
+    ("comet.rhai", include_str!("../scripts/comet.rhai")),
+    ("solid.rhai", include_str!("../scripts/solid.rhai")),
+    ("off.rhai", include_str!("../scripts/off.rhai")),
 ];
 
 /// Default directory for user `.rhai` lighting scripts.
