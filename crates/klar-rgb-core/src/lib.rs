@@ -1,14 +1,16 @@
 pub mod device;
 pub mod diag;
+pub mod drivers;
 pub mod error;
 pub mod led;
 pub mod script;
 pub mod state;
+pub mod transport;
 
 pub use device::{
-    AsusAuraUsbDevice, AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, RgbOutput,
-    list_hid_devices, open_device,
+    AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, RgbOutput, list_hid_devices, open_device,
 };
+pub use drivers::{AlienwareMonitorDevice, AsusAuraUsbDevice, DRIVERS, HidDriver, RazerUsbDevice};
 pub use error::CoreError;
 pub use led::{LedStrip, Rgb, hsv_to_rgb};
 pub use script::{
@@ -18,3 +20,4 @@ pub use script::{
 pub use state::{
     AppState, DeviceState, Profile, default_state_path, encode_script_path, resolve_script_path,
 };
+pub use transport::{HidDeviceMeta, HidTransport};
