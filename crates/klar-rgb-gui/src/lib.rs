@@ -3,26 +3,25 @@ mod tray;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
-
-use tray::{SystemTray, TrayEvent, trim_working_set};
+use std::process::Command;
+use std::time::Duration;
 
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::widget::canvas::{self, Geometry, Path, Program};
 use iced::widget::{
     button, column, container, horizontal_rule, horizontal_space, row, scrollable, text,
     text_editor, text_input, vertical_rule,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme, time,
-    window,
+    Alignment, Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Size,
+    Subscription, Task, Theme, mouse, time, window,
 };
 use klar_rgb_core::{
-    AppState, AsyncRgbWorker, DeviceInfo, DeviceKind, DeviceState, DryRunDevice, ProfileScheduler,
-    Rgb, ScriptRunner, default_state_path, encode_script_path, ensure_scripts_dir,
-    list_hid_devices, list_scripts, local_time_hm, open_device, parse_hhmm, resolve_script_path,
+    DaemonConfig, DaemonServer, DaemonSnapshot, DeviceSlotView, Rgb, RpcClient, RpcRequest,
+    RpcResponse, list_scripts, parse_hhmm,
 };
+use tray::{SystemTray, TrayEvent};
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-rgb-64.rgba");
 
@@ -38,22 +37,88 @@ const FG_TEXT: Color = Color::from_rgb(0.902, 0.906, 0.918); // #E6E7EA
 const FG_MUTED: Color = Color::from_rgb(0.600, 0.620, 0.667); // #999EAA
 
 #[derive(Debug, Clone)]
-pub struct GuiConfig {
+pub struct GuiClientConfig {
+    pub client: RpcClient,
     pub scripts_dir: PathBuf,
-    pub initial_script: Option<PathBuf>,
-    pub dry_run: bool,
-    pub led_count: usize,
-    pub start_minimized: bool,
+}
+
+/// Run the headless system-tray daemon (zero `iced` / `wgpu` GPU memory loaded).
+/// Spawns the `wgpu` GUI client process on demand when the user clicks the tray icon.
+pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
+    let scripts_dir = cfg.scripts_dir.clone();
+    let server = DaemonServer::start(cfg).map_err(|e| e.to_string())?;
+    let tray = SystemTray::spawn();
+    let mut autostart_enabled = autostart::is_enabled();
+    let mut last_menu: Option<(Vec<String>, Option<String>, bool)> = None;
+
+    klar_rgb_core::diag::info(&format!(
+        "tray daemon started: addr={}, tray={}, autostart={}",
+        server.addr(),
+        tray.is_some(),
+        autostart_enabled
+    ));
+
+    while !server.is_stopped() {
+        if let Some(ref t) = tray {
+            let (profiles, active) = server.profiles_and_active();
+            let menu_state = (profiles, active, autostart_enabled);
+            if last_menu.as_ref() != Some(&menu_state) {
+                t.set_menu_state(menu_state.0.clone(), menu_state.1.clone(), menu_state.2);
+                last_menu = Some(menu_state);
+            }
+            while let Some(evt) = t.poll_event() {
+                match evt {
+                    TrayEvent::Show => {
+                        klar_rgb_core::diag::info("tray: launching GUI client");
+                        if let Ok(exe) = std::env::current_exe() {
+                            let mut cmd = Command::new(exe);
+                            cmd.arg("--scripts-dir").arg(&scripts_dir);
+                            let _ = cmd.spawn();
+                        }
+                    }
+                    TrayEvent::SwitchProfile(name) => {
+                        server.apply_profile(&name, "tray");
+                    }
+                    TrayEvent::ToggleAutostart => {
+                        let target = !autostart_enabled;
+                        match autostart::set_enabled(target) {
+                            Ok(()) => {
+                                autostart_enabled = target;
+                                klar_rgb_core::diag::info(&format!(
+                                    "tray: autostart set to {target}"
+                                ));
+                            }
+                            Err(e) => {
+                                klar_rgb_core::diag::error(&format!(
+                                    "tray: autostart toggle failed: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    TrayEvent::Quit => {
+                        klar_rgb_core::diag::info("tray: quit requested");
+                        server.request_stop();
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    if let Some(ref t) = tray {
+        t.shutdown();
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     PreviewTick,
-    CheckHotReload,
     SelectScript(PathBuf),
     NewScript,
     RescanDevices,
-    SelectDevice(usize),
+    SelectDevice(String),
     EditorAction(text_editor::Action),
     SaveAndReload,
     TogglePlay,
@@ -71,435 +136,94 @@ enum Message {
         modified_key: Key,
         modifiers: Modifiers,
     },
-    PollTray,
-    HideToTray,
-    ShowFromTray,
-    CloseRequested,
-    ExitApp,
-}
-
-struct DeviceSlot {
-    info: DeviceInfo,
-    worker: Option<AsyncRgbWorker>,
-    script_path: Option<PathBuf>,
-    script_mtime: Option<SystemTime>,
-    runner: Option<Arc<ScriptRunner>>,
-    script_error: Option<String>,
-    preview: Vec<Rgb>,
-    led_count: usize,
-    last_interval: Option<Duration>,
-    playing: bool,
-}
-
-impl DeviceSlot {
-    fn new(
-        info: DeviceInfo,
-        led_count: usize,
-        auto_connect: bool,
-        start_time: Instant,
-    ) -> (Self, Option<String>) {
-        let count = led_count.clamp(1, 120);
-        let (worker, playing, err_msg) = if auto_connect {
-            if info.is_dry_run {
-                let w = AsyncRgbWorker::spawn_with_clock(
-                    Box::new(DryRunDevice::new(count)),
-                    start_time,
-                    count,
-                );
-                w.set_playing(true);
-                (Some(w), true, None)
-            } else {
-                match open_device(&info) {
-                    Ok(dev) => {
-                        let w = AsyncRgbWorker::spawn_with_clock(dev, start_time, count);
-                        w.set_playing(true);
-                        (Some(w), true, None)
-                    }
-                    Err(e) => (None, false, Some(format!("{}: {e}", info.name))),
-                }
-            }
-        } else {
-            (None, false, None)
-        };
-
-        let slot = Self {
-            info,
-            worker,
-            script_path: None,
-            script_mtime: None,
-            runner: None,
-            script_error: None,
-            preview: vec![Rgb::BLACK; count],
-            led_count: count,
-            last_interval: None,
-            playing,
-        };
-        (slot, err_msg)
-    }
-
-    fn ensure_connected(&mut self, start_time: Instant) -> Result<(), String> {
-        if self.worker.is_some() {
-            return Ok(());
-        }
-        let w = if self.info.is_dry_run {
-            AsyncRgbWorker::spawn_with_clock(
-                Box::new(DryRunDevice::new(self.led_count)),
-                start_time,
-                self.led_count,
-            )
-        } else {
-            let dev = open_device(&self.info).map_err(|e| format!("Open failed: {e}"))?;
-            AsyncRgbWorker::spawn_with_clock(dev, start_time, self.led_count)
-        };
-        if let Some(ref runner) = self.runner {
-            w.set_script(Arc::clone(runner));
-        }
-        w.set_playing(self.playing);
-        self.worker = Some(w);
-        Ok(())
-    }
-
-    fn assign_script(&mut self, path: PathBuf, src: &str) {
-        self.script_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        self.script_path = Some(path);
-        self.compile_source(src);
-    }
-
-    fn compile_source(&mut self, src: &str) {
-        match ScriptRunner::compile(src) {
-            Ok(runner) => {
-                let arc = Arc::new(runner);
-                if let Some(ref w) = self.worker {
-                    w.set_script(Arc::clone(&arc));
-                }
-                self.runner = Some(arc);
-                self.script_error = None;
-            }
-            Err(e) => {
-                self.script_error = Some(e.to_string());
-            }
-        }
-    }
-
-    fn set_playing(&mut self, playing: bool) {
-        self.playing = playing;
-        if let Some(ref w) = self.worker {
-            w.set_playing(playing);
-        }
-    }
-
-    fn set_led_count(&mut self, count: usize) {
-        let clamped = count.clamp(1, 120);
-        self.led_count = clamped;
-        self.preview.resize(clamped, Rgb::BLACK);
-        if let Some(ref w) = self.worker {
-            w.set_led_count(clamped);
-        }
-    }
-
-    fn sync_from_worker(&mut self) -> Option<String> {
-        let snap = self.worker.as_ref()?.snapshot();
-        if !snap.preview.is_empty() {
-            self.preview = snap.preview;
-        }
-        self.last_interval = snap.last_interval;
-        if snap.script_error.is_some() {
-            self.script_error = snap.script_error;
-        }
-        snap.hid_error
-    }
-
-    fn script_label(&self) -> String {
-        self.script_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "none".to_owned())
-    }
+    CloseGuiToTray,
+    QuitAll,
 }
 
 struct GuiApp {
+    client: RpcClient,
     scripts_dir: PathBuf,
-    state_path: PathBuf,
-    persisted: AppState,
     scripts: Vec<PathBuf>,
-    slots: Vec<DeviceSlot>,
-    selected_slot: usize,
+    snap: DaemonSnapshot,
     editor_content: text_editor::Content,
+    loaded_script_path: Option<PathBuf>,
     dirty: bool,
-    start_time: Instant,
-    status_msg: String,
-    dry_run_only: bool,
-    tray: Option<SystemTray>,
-    window_hidden: bool,
+    status_override: Option<String>,
     autostart_enabled: bool,
     profile_name_input: String,
     schedule_time_input: String,
-    scheduler: ProfileScheduler,
 }
 
 impl GuiApp {
-    fn new(cfg: GuiConfig) -> (Self, Task<Message>) {
-        let start_time = Instant::now();
-        let scripts = ensure_scripts_dir(&cfg.scripts_dir).unwrap_or_default();
-        let state_path = default_state_path(&cfg.scripts_dir);
-        let persisted = AppState::load(&state_path);
-        let hid_devices = if cfg.dry_run {
-            Vec::new()
-        } else {
-            list_hid_devices()
-        };
-
-        let mut slots = Vec::new();
-        let mut connect_errors = Vec::new();
-
-        // Always include Dry Run preview slot
-        let dry_saved = persisted.devices.get("dry-run");
-        let dry_leds = dry_saved.and_then(|d| d.led_count).unwrap_or(cfg.led_count);
-        let dry_auto = if cfg.dry_run || hid_devices.is_empty() {
-            dry_saved.and_then(|d| d.playing).unwrap_or(true)
-        } else {
-            dry_saved.and_then(|d| d.playing).unwrap_or(false)
-        };
-        let (dry_slot, _) = DeviceSlot::new(
-            DeviceInfo {
-                id: "dry-run".to_owned(),
-                name: "Dry Run (Preview)".to_owned(),
-                kind: DeviceKind::DryRun,
-                vid: 0,
-                pid: 0,
-                default_led_count: cfg.led_count.clamp(1, 120),
-                is_dry_run: true,
-            },
-            dry_leds,
-            dry_auto,
-            start_time,
-        );
-        slots.push(dry_slot);
-
-        // Add every detected HID device and connect them in parallel (unless --dry-run or saved paused)
-        for dev in hid_devices {
-            let saved = persisted.devices.get(&dev.id);
-            let default_count = if dev.kind == DeviceKind::AsusAura {
-                cfg.led_count
-            } else {
-                dev.default_led_count
-            };
-            let count = saved.and_then(|d| d.led_count).unwrap_or(default_count);
-            let auto_play = !cfg.dry_run && saved.and_then(|d| d.playing).unwrap_or(true);
-            let (slot, err) = DeviceSlot::new(dev, count, auto_play, start_time);
-            if let Some(e) = err {
-                connect_errors.push(e);
+    fn new(cfg: GuiClientConfig) -> (Self, Task<Message>) {
+        let scripts = list_scripts(&cfg.scripts_dir);
+        let snap = match cfg.client.call(&RpcRequest::GetSnapshot) {
+            Ok(RpcResponse::Snapshot(s)) => s,
+            Ok(RpcResponse::Err { message }) => fallback_snapshot(&cfg.scripts_dir, message),
+            Ok(RpcResponse::Pong) => {
+                fallback_snapshot(&cfg.scripts_dir, "Unexpected daemon response".to_owned())
             }
-            slots.push(slot);
-        }
-
-        let selected_slot = if cfg.dry_run {
-            0
-        } else {
-            persisted
-                .selected_device_id
-                .as_deref()
-                .and_then(|id| slots.iter().position(|s| s.info.id == id))
-                .unwrap_or(if slots.len() > 1 { 1 } else { 0 })
+            Err(e) => fallback_snapshot(&cfg.scripts_dir, format!("Daemon unreachable: {e}")),
         };
-        let connected_count = slots
-            .iter()
-            .filter(|s| !s.info.is_dry_run && s.worker.is_some())
-            .count();
-
-        let status_msg = if cfg.dry_run {
-            "Dry Run mode".to_owned()
-        } else if !connect_errors.is_empty() {
-            format!(
-                "Connected {connected_count} device(s) ({})",
-                connect_errors[0]
-            )
-        } else if connected_count > 0 {
-            format!("Running on {connected_count} device(s) simultaneously")
-        } else {
-            "No HID devices found — Dry Run".to_owned()
-        };
-
-        let now_hm = local_time_hm();
-        let scheduler = ProfileScheduler::new_seeded(&persisted.schedules, now_hm);
-        let tray = SystemTray::spawn();
-        let autostart_enabled = autostart::is_enabled();
-        klar_rgb_core::diag::info(&format!(
-            "gui init: minimized={}, dry_run={}, tray={}, autostart={}, devices={}, profiles={}, active_profile={:?}, schedules={}, seeded_rule={:?}",
-            cfg.start_minimized,
-            cfg.dry_run,
-            tray.is_some(),
-            autostart_enabled,
-            slots.len().saturating_sub(1),
-            persisted.profiles.len(),
-            persisted.active_profile,
-            persisted.schedules.len(),
-            scheduler
-                .effective()
-                .map(|e| format!("{}->{}", e.time_label(), e.profile)),
-        ));
 
         let mut app = Self {
+            client: cfg.client,
             scripts_dir: cfg.scripts_dir,
-            state_path,
-            persisted,
             scripts,
-            slots,
-            selected_slot,
+            snap,
             editor_content: text_editor::Content::new(),
+            loaded_script_path: None,
             dirty: false,
-            start_time,
-            status_msg,
-            dry_run_only: cfg.dry_run,
-            tray,
-            window_hidden: cfg.start_minimized,
-            autostart_enabled,
+            status_override: None,
+            autostart_enabled: autostart::is_enabled(),
             profile_name_input: String::new(),
             schedule_time_input: String::new(),
-            scheduler,
         };
-
-        let cli_script = cfg.initial_script.filter(|p| p.is_file());
-        let fallback_script = app.scripts.first().cloned();
-
-        for idx in 0..app.slots.len() {
-            let saved_script = app
-                .persisted
-                .devices
-                .get(&app.slots[idx].info.id)
-                .and_then(|d| d.script.as_deref())
-                .and_then(|s| resolve_script_path(&app.scripts_dir, s));
-            let path = cli_script
-                .clone()
-                .or(saved_script)
-                .or_else(|| fallback_script.clone());
-            if let Some(path) = path
-                && let Ok(src) = fs::read_to_string(&path)
-            {
-                app.slots[idx].assign_script(path, &src);
-            }
-        }
-        app.load_editor_from_selected_slot();
-        app.sync_tray_profiles();
-        if cfg.start_minimized {
-            trim_working_set();
-        }
-
+        app.sync_editor_to_selected(true);
         (app, Task::none())
     }
 
-    fn sync_tray_profiles(&self) {
-        if let Some(ref tray) = self.tray {
-            tray.set_menu_state(
-                self.persisted.profile_names(),
-                self.persisted.active_profile.clone(),
-                self.autostart_enabled,
-            );
+    fn active_slot(&self) -> Option<&DeviceSlotView> {
+        if let Some(ref id) = self.snap.selected_device_id
+            && let Some(slot) = self.snap.slots.iter().find(|s| &s.id == id)
+        {
+            return Some(slot);
         }
+        self.snap.slots.first()
     }
 
-    fn apply_profile(&mut self, name: &str, source: &str) -> Task<Message> {
-        if !self.persisted.apply_profile(name) {
-            klar_rgb_core::diag::error(&format!(
-                "profile apply failed (source={source}): unknown profile '{name}'"
-            ));
-            return Task::none();
-        }
-        let start_time = self.start_time;
-        let mut applied_summary = Vec::new();
-        for idx in 0..self.slots.len() {
-            let dev_id = self.slots[idx].info.id.clone();
-            let Some(saved) = self.persisted.devices.get(&dev_id).cloned() else {
-                continue;
-            };
-            if let Some(count) = saved.led_count
-                && self.slots[idx].led_count != count.clamp(1, 120)
-            {
-                self.slots[idx].set_led_count(count);
+    fn active_device_id(&self) -> Option<String> {
+        self.active_slot().map(|s| s.id.clone())
+    }
+
+    fn send_rpc(&mut self, req: RpcRequest) {
+        self.status_override = None;
+        match self.client.call(&req) {
+            Ok(RpcResponse::Snapshot(s)) => {
+                self.snap = s;
+                self.sync_editor_to_selected(false);
             }
-            if let Some(ref script_ref) = saved.script {
-                match resolve_script_path(&self.scripts_dir, script_ref) {
-                    Some(path) => match fs::read_to_string(&path) {
-                        Ok(src) => self.slots[idx].assign_script(path, &src),
-                        Err(e) => klar_rgb_core::diag::error(&format!(
-                            "profile '{name}' failed reading '{}' for {dev_id}: {e}",
-                            path.display()
-                        )),
-                    },
-                    None => klar_rgb_core::diag::error(&format!(
-                        "profile '{name}' script '{script_ref}' not found for {dev_id}"
-                    )),
-                }
+            Ok(RpcResponse::Err { message }) => {
+                self.status_override = Some(message);
             }
-            let want_play = saved.playing.unwrap_or(self.slots[idx].playing);
-            if want_play && (!self.dry_run_only || self.slots[idx].info.is_dry_run) {
-                match self.slots[idx].ensure_connected(start_time) {
-                    Ok(()) => self.slots[idx].set_playing(true),
-                    Err(e) => klar_rgb_core::diag::error(&format!(
-                        "profile '{name}' failed connecting {dev_id}: {e}"
-                    )),
-                }
-            } else {
-                self.slots[idx].set_playing(false);
-            }
-            if !self.slots[idx].info.is_dry_run {
-                applied_summary.push(format!(
-                    "{dev_id}={}({})",
-                    self.slots[idx].script_label(),
-                    if self.slots[idx].playing {
-                        "play"
-                    } else {
-                        "pause"
-                    }
-                ));
+            Ok(RpcResponse::Pong) => {}
+            Err(e) => {
+                self.status_override = Some(format!("Daemon RPC error: {e}"));
             }
         }
-        self.load_editor_from_selected_slot();
-        self.save_state();
-        self.sync_tray_profiles();
-        klar_rgb_core::diag::info(&format!(
-            "profile applied: '{name}' (source={source}) [{}]",
-            applied_summary.join(", ")
-        ));
-        self.status_msg = format!("Profile: {name}");
-        Task::none()
     }
 
-    fn save_state(&mut self) {
-        self.persisted.selected_device_id = Some(self.slots[self.selected_slot].info.id.clone());
-        for slot in &self.slots {
-            self.persisted.devices.insert(
-                slot.info.id.clone(),
-                DeviceState {
-                    script: slot
-                        .script_path
-                        .as_deref()
-                        .map(|p| encode_script_path(&self.scripts_dir, p)),
-                    led_count: Some(slot.led_count),
-                    playing: Some(slot.playing),
-                },
-            );
+    fn sync_editor_to_selected(&mut self, force: bool) {
+        if self.dirty && !force {
+            return;
         }
-        if let Err(e) = self.persisted.save(&self.state_path) {
-            klar_rgb_core::diag::error(&format!("Failed to save state: {e}"));
+        let target_path = self.active_slot().and_then(|s| s.script_path.clone());
+        if !force && target_path == self.loaded_script_path {
+            return;
         }
-    }
-
-    fn active_slot(&self) -> &DeviceSlot {
-        &self.slots[self.selected_slot]
-    }
-
-    fn title(&self) -> String {
-        let slot = self.active_slot();
-        let script = slot.script_label();
-        let star = if self.dirty { "*" } else { "" };
-        format!("{star}{script} ({}) — Klar RGB", slot.info.name)
-    }
-
-    fn load_editor_from_selected_slot(&mut self) {
         self.dirty = false;
-        if let Some(ref path) = self.active_slot().script_path
+        self.loaded_script_path = target_path.clone();
+        if let Some(ref path) = target_path
             && let Ok(src) = fs::read_to_string(path)
         {
             self.editor_content = text_editor::Content::with_text(&src);
@@ -508,90 +232,31 @@ impl GuiApp {
         }
     }
 
-    fn sync_selected_preview(&mut self) {
-        let idx = self.selected_slot;
-        if let Some(hid_err) = self.slots[idx].sync_from_worker() {
-            self.status_msg = format!("HID error ({}): {hid_err}", self.slots[idx].info.name);
-        }
+    fn title(&self) -> String {
+        let Some(slot) = self.active_slot() else {
+            return "Klar RGB".to_owned();
+        };
+        let script = slot.script_label();
+        let star = if self.dirty { "*" } else { "" };
+        format!("{star}{script} ({}) — Klar RGB", slot.name)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::PreviewTick => {
-                if !self.window_hidden {
-                    self.sync_selected_preview();
+                if let Ok(RpcResponse::Snapshot(s)) = self.client.call(&RpcRequest::GetSnapshot) {
+                    self.snap = s;
+                    self.sync_editor_to_selected(false);
                 }
             }
-            Message::CheckHotReload => {
-                let mut reloaded_selected = false;
-                for idx in 0..self.slots.len() {
-                    if idx == self.selected_slot && self.dirty {
-                        continue;
-                    }
-                    let changed_path = self.slots[idx].script_path.as_ref().and_then(|path| {
-                        let mtime = fs::metadata(path).and_then(|m| m.modified()).ok()?;
-                        if self.slots[idx].script_mtime != Some(mtime) {
-                            Some((path.clone(), mtime))
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some((path, mtime)) = changed_path
-                        && let Ok(src) = fs::read_to_string(&path)
-                    {
-                        self.slots[idx].script_mtime = Some(mtime);
-                        self.slots[idx].compile_source(&src);
-                        if idx == self.selected_slot {
-                            self.editor_content = text_editor::Content::with_text(&src);
-                            reloaded_selected = true;
-                        }
-                    }
-                }
-                if reloaded_selected {
-                    self.status_msg = "Hot-reloaded from disk".to_owned();
-                } else if !self.window_hidden {
-                    self.sync_selected_preview();
-                }
-                if !self.persisted.schedules.is_empty()
-                    && let Some(hm) = local_time_hm()
-                    && let Some(profile) = self.scheduler.poll(&self.persisted.schedules, hm)
-                {
-                    klar_rgb_core::diag::info(&format!(
-                        "schedule triggered at {:02}:{:02} -> '{profile}'",
-                        hm.0, hm.1
-                    ));
-                    let switch_task = self.apply_profile(&profile, "schedule");
-                    self.status_msg = format!("Scheduled → {profile}");
-                    return switch_task;
-                }
-            }
-            Message::SelectScript(path) => match fs::read_to_string(&path) {
-                Ok(src) => {
-                    let idx = self.selected_slot;
-                    let start_time = self.start_time;
-                    self.slots[idx].assign_script(path, &src);
-                    self.editor_content = text_editor::Content::with_text(&src);
+            Message::SelectScript(path) => {
+                if let Some(device_id) = self.active_device_id() {
                     self.dirty = false;
-                    self.status_msg = format!(
-                        "Assigned {} to {}",
-                        self.slots[idx].script_label(),
-                        self.slots[idx].info.name
-                    );
-                    if !self.slots[idx].playing {
-                        if let Err(e) = self.slots[idx].ensure_connected(start_time) {
-                            self.status_msg = e;
-                            self.save_state();
-                            return Task::none();
-                        }
-                        self.slots[idx].set_playing(true);
-                    }
-                    self.save_state();
+                    self.loaded_script_path = None;
+                    self.send_rpc(RpcRequest::SelectScript { device_id, path });
+                    self.sync_editor_to_selected(true);
                 }
-                Err(e) => {
-                    self.slots[self.selected_slot].script_error =
-                        Some(format!("Failed to read script: {e}"));
-                }
-            },
+            }
             Message::NewScript => {
                 let mut n = 1usize;
                 let path = loop {
@@ -603,7 +268,7 @@ impl GuiApp {
                 };
                 let template = "// Custom Klar RGB script\n// Return seconds until next tick (or 0.0 for static)\nfn tick(t, leds) {\n    let n = leds.len();\n    for i in 0..n {\n        leds.set_hsv(i, (t * 45.0 + i * 10.0) % 360.0, 1.0, 0.7);\n    }\n    1.0 / 30.0\n}\n";
                 if let Err(e) = fs::write(&path, template) {
-                    self.status_msg = format!("Create failed: {e}");
+                    self.status_override = Some(format!("Create failed: {e}"));
                 } else {
                     self.scripts = list_scripts(&self.scripts_dir);
                     return self.update(Message::SelectScript(path));
@@ -611,50 +276,13 @@ impl GuiApp {
             }
             Message::RescanDevices => {
                 self.scripts = list_scripts(&self.scripts_dir);
-                if self.dry_run_only {
-                    self.status_msg = "Dry Run mode (hardware scan disabled)".to_owned();
-                    return Task::none();
-                }
-                let existing_ids: Vec<String> =
-                    self.slots.iter().map(|s| s.info.id.clone()).collect();
-                let mut added = 0usize;
-                let default_script = self.scripts.first().cloned();
-                let start_time = self.start_time;
-                for dev in list_hid_devices() {
-                    if !existing_ids.contains(&dev.id) {
-                        let saved = self.persisted.devices.get(&dev.id);
-                        let count = saved
-                            .and_then(|d| d.led_count)
-                            .unwrap_or(dev.default_led_count);
-                        let auto_play =
-                            !self.dry_run_only && saved.and_then(|d| d.playing).unwrap_or(true);
-                        let script_path = saved
-                            .and_then(|d| d.script.as_deref())
-                            .and_then(|s| resolve_script_path(&self.scripts_dir, s))
-                            .or_else(|| default_script.clone());
-                        let (mut slot, _) = DeviceSlot::new(dev, count, auto_play, start_time);
-                        if let Some(ref p) = script_path
-                            && let Ok(src) = fs::read_to_string(p)
-                        {
-                            slot.assign_script(p.clone(), &src);
-                        }
-                        self.slots.push(slot);
-                        added += 1;
-                    }
-                }
-                self.status_msg = format!(
-                    "{} HID device(s) total ({added} new)",
-                    self.slots.len().saturating_sub(1)
-                );
+                self.send_rpc(RpcRequest::RescanDevices);
             }
-            Message::SelectDevice(idx) => {
-                if idx < self.slots.len() {
-                    self.selected_slot = idx;
-                    self.sync_selected_preview();
-                    self.load_editor_from_selected_slot();
-                    self.status_msg = format!("Selected: {}", self.slots[idx].info.name);
-                    self.save_state();
-                }
+            Message::SelectDevice(device_id) => {
+                self.dirty = false;
+                self.loaded_script_path = None;
+                self.send_rpc(RpcRequest::SelectDevice { device_id });
+                self.sync_editor_to_selected(true);
             }
             Message::EditorAction(action) => {
                 let is_edit = action.is_edit();
@@ -665,136 +293,86 @@ impl GuiApp {
             }
             Message::SaveAndReload => {
                 let src = self.editor_content.text();
-                let active_path = self.slots[self.selected_slot].script_path.clone();
-                if let Some(ref path) = active_path {
-                    if let Err(e) = fs::write(path, &src) {
-                        self.status_msg = format!("Save failed: {e}");
+                let active_path = self.active_slot().and_then(|s| s.script_path.clone());
+                if let Some(path) = active_path {
+                    if let Err(e) = fs::write(&path, &src) {
+                        self.status_override = Some(format!("Save failed: {e}"));
                         return Task::none();
                     }
-                    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
                     self.dirty = false;
-
-                    // Reload this script on EVERY device currently using it!
-                    for idx in 0..self.slots.len() {
-                        if self.slots[idx].script_path.as_ref() == Some(path) {
-                            self.slots[idx].script_mtime = mtime;
-                            self.slots[idx].compile_source(&src);
-                        }
-                    }
-                    if self.slots[self.selected_slot].script_error.is_none() {
-                        self.status_msg = "Saved & reloaded".to_owned();
-                    }
-                } else {
-                    let idx = self.selected_slot;
-                    self.slots[idx].compile_source(&src);
+                    self.send_rpc(RpcRequest::ReloadScript { path });
                 }
             }
             Message::TogglePlay => {
-                let idx = self.selected_slot;
-                let start_time = self.start_time;
-                if self.slots[idx].playing {
-                    self.slots[idx].set_playing(false);
-                    self.status_msg = format!("Paused {}", self.slots[idx].info.name);
-                    self.save_state();
-                } else {
-                    if let Err(e) = self.slots[idx].ensure_connected(start_time) {
-                        self.status_msg = e;
-                        return Task::none();
-                    }
-                    self.slots[idx].set_playing(true);
-                    self.status_msg = format!("Running {}", self.slots[idx].info.name);
-                    self.save_state();
+                if let Some(slot) = self.active_slot() {
+                    let device_id = slot.id.clone();
+                    let playing = !slot.playing;
+                    self.send_rpc(RpcRequest::SetPlaying { device_id, playing });
                 }
             }
             Message::ChangeLedCount(delta) => {
-                let idx = self.selected_slot;
-                let next = (self.slots[idx].led_count as isize + delta).clamp(1, 120) as usize;
-                self.slots[idx].set_led_count(next);
-                self.save_state();
+                if let Some(slot) = self.active_slot() {
+                    let device_id = slot.id.clone();
+                    let count = (slot.led_count as isize + delta).clamp(1, 120) as usize;
+                    self.send_rpc(RpcRequest::SetLedCount { device_id, count });
+                }
             }
             Message::ProfileNameChanged(s) => {
                 self.profile_name_input = s;
             }
             Message::SaveProfile => {
-                // Flush current device slots into persisted.devices before snapshotting
-                self.save_state();
-                let raw = self.profile_name_input.clone();
-                if let Some(name) = self.persisted.save_profile(&raw) {
+                let name = self.profile_name_input.trim().to_owned();
+                if !name.is_empty() {
                     self.profile_name_input.clear();
-                    self.save_state();
-                    self.sync_tray_profiles();
-                    klar_rgb_core::diag::info(&format!("profile saved: '{name}'"));
-                    self.status_msg = format!("Saved profile: {name}");
+                    self.send_rpc(RpcRequest::SaveProfile { name });
                 }
             }
             Message::ApplyProfile(name) => {
-                return self.apply_profile(&name, "gui");
+                self.dirty = false;
+                self.loaded_script_path = None;
+                self.send_rpc(RpcRequest::ApplyProfile { name });
+                self.sync_editor_to_selected(true);
             }
             Message::DeleteProfile(name) => {
-                if self.persisted.delete_profile(&name) {
-                    self.scheduler
-                        .resync(&self.persisted.schedules, local_time_hm());
-                    self.save_state();
-                    self.sync_tray_profiles();
-                    klar_rgb_core::diag::info(&format!("profile deleted: '{name}'"));
-                    self.status_msg = format!("Deleted profile: {name}");
-                }
+                self.send_rpc(RpcRequest::DeleteProfile { name });
             }
             Message::ScheduleTimeChanged(s) => {
                 self.schedule_time_input = s;
             }
             Message::AddSchedule => {
                 let Some((hour, minute)) = parse_hhmm(&self.schedule_time_input) else {
-                    self.status_msg = "Enter time as HH:MM (24h, e.g. 23:00)".to_owned();
+                    self.status_override = Some("Enter time as HH:MM (24h, e.g. 23:00)".to_owned());
                     return Task::none();
                 };
-                let Some(profile) = self.persisted.active_profile.clone() else {
-                    self.status_msg = "Select or save a profile first".to_owned();
+                let Some(profile) = self.snap.active_profile.clone() else {
+                    self.status_override = Some("Select or save a profile first".to_owned());
                     return Task::none();
                 };
-                if self.persisted.add_schedule(hour, minute, &profile) {
-                    self.schedule_time_input.clear();
-                    self.scheduler
-                        .resync(&self.persisted.schedules, local_time_hm());
-                    self.save_state();
-                    klar_rgb_core::diag::info(&format!(
-                        "schedule added: {hour:02}:{minute:02} -> '{profile}'"
-                    ));
-                    self.status_msg = format!("Scheduled {hour:02}:{minute:02} → {profile}");
-                }
+                self.schedule_time_input.clear();
+                self.send_rpc(RpcRequest::AddSchedule {
+                    hour,
+                    minute,
+                    profile,
+                });
             }
-            Message::RemoveSchedule(idx) => {
-                let removed = self.persisted.schedules.get(idx).cloned();
-                if self.persisted.remove_schedule(idx) {
-                    self.scheduler
-                        .resync(&self.persisted.schedules, local_time_hm());
-                    self.save_state();
-                    if let Some(r) = removed {
-                        klar_rgb_core::diag::info(&format!(
-                            "schedule removed: {} -> '{}'",
-                            r.time_label(),
-                            r.profile
-                        ));
-                    }
-                    self.status_msg = "Removed schedule".to_owned();
-                }
+            Message::RemoveSchedule(index) => {
+                self.send_rpc(RpcRequest::RemoveSchedule { index });
             }
             Message::ToggleAutostart => {
                 let target = !self.autostart_enabled;
                 match autostart::set_enabled(target) {
                     Ok(()) => {
                         self.autostart_enabled = target;
-                        self.sync_tray_profiles();
-                        klar_rgb_core::diag::info(&format!("autostart set to {target}"));
-                        self.status_msg = if target {
+                        klar_rgb_core::diag::info(&format!("gui: autostart set to {target}"));
+                        self.status_override = Some(if target {
                             "Auto-start with Windows enabled (starts in tray)".to_owned()
                         } else {
                             "Auto-start with Windows disabled".to_owned()
-                        };
+                        });
                     }
                     Err(e) => {
-                        klar_rgb_core::diag::error(&format!("autostart toggle failed: {e}"));
-                        self.status_msg = format!("Auto-start error: {e}");
+                        klar_rgb_core::diag::error(&format!("gui: autostart toggle failed: {e}"));
+                        self.status_override = Some(format!("Auto-start error: {e}"));
                     }
                 }
             }
@@ -831,55 +409,19 @@ impl GuiApp {
                         return self.update(Message::SaveAndReload);
                     }
                     if is_char('q') {
-                        return self.update(Message::ExitApp);
+                        return self.update(Message::QuitAll);
                     }
                 }
                 if matches!(key, Key::Named(Named::F5)) {
                     return self.update(Message::SaveAndReload);
                 }
             }
-            Message::PollTray => {
-                if let Some(ref tray) = self.tray
-                    && let Some(evt) = tray.poll_event()
-                {
-                    return match evt {
-                        TrayEvent::Show => self.update(Message::ShowFromTray),
-                        TrayEvent::SwitchProfile(name) => self.apply_profile(&name, "tray"),
-                        TrayEvent::ToggleAutostart => self.update(Message::ToggleAutostart),
-                        TrayEvent::Quit => self.update(Message::ExitApp),
-                    };
-                }
+            Message::CloseGuiToTray => {
+                // Close ONLY the GUI client process — daemon keeps running in tray at ~5 MB RAM!
+                return fast_exit();
             }
-            Message::HideToTray => {
-                if self.tray.is_some() {
-                    self.window_hidden = true;
-                    klar_rgb_core::diag::info("window hidden to tray");
-                    trim_working_set();
-                    return window::get_latest()
-                        .and_then(|id| window::change_mode(id, window::Mode::Hidden));
-                }
-            }
-            Message::ShowFromTray => {
-                self.window_hidden = false;
-                self.sync_selected_preview();
-                klar_rgb_core::diag::info("window restored from tray");
-                return window::get_latest().and_then(|id| {
-                    Task::batch([
-                        window::change_mode(id, window::Mode::Windowed),
-                        window::gain_focus(id),
-                    ])
-                });
-            }
-            Message::CloseRequested => {
-                if self.tray.is_some() {
-                    return self.update(Message::HideToTray);
-                }
-                return self.update(Message::ExitApp);
-            }
-            Message::ExitApp => {
-                if let Some(ref tray) = self.tray {
-                    tray.shutdown();
-                }
+            Message::QuitAll => {
+                let _ = self.client.call(&RpcRequest::Shutdown);
                 return fast_exit();
             }
         }
@@ -887,7 +429,7 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let hot_reload = time::every(Duration::from_secs(1)).map(|_| Message::CheckHotReload);
+        let preview_tick = time::every(Duration::from_millis(40)).map(|_| Message::PreviewTick);
         let keys = event::listen_with(|evt, _status, _id| match evt {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -901,32 +443,40 @@ impl GuiApp {
             }),
             _ => None,
         });
-        let close = window::close_requests().map(|_| Message::CloseRequested);
-        let mut subs = vec![hot_reload, keys, close];
-        // Only refresh the 72px LED preview while the window is visible and the selected slot is playing
-        if !self.window_hidden && self.active_slot().playing {
-            subs.push(time::every(Duration::from_millis(40)).map(|_| Message::PreviewTick));
-        }
-        if self.tray.is_some() {
-            subs.push(time::every(Duration::from_millis(200)).map(|_| Message::PollTray));
-        }
-        Subscription::batch(subs)
+        let close = window::close_requests().map(|_| Message::CloseGuiToTray);
+        Subscription::batch([preview_tick, keys, close])
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let slot = self.active_slot();
+        let Some(slot) = self.active_slot() else {
+            return container(text("Connecting to Klar RGB daemon...").color(FG_TEXT))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_CHROME)),
+                    ..container::Style::default()
+                })
+                .into();
+        };
+
         let play_label = if slot.playing { "Pause" } else { "Play" };
         let play_bg = if slot.playing { BG_OK } else { BG_SELECTED };
         let pace_label = if !slot.playing {
             "Paused".to_owned()
         } else {
-            match slot.last_interval {
-                Some(d) if d.as_secs_f64() > 0.0 => {
-                    format!("{:.0} FPS", (1.0 / d.as_secs_f64()).round())
-                }
+            match slot.last_interval_ms {
+                Some(ms) if ms > 0 => format!("{:.0} FPS", (1000.0 / ms as f64).round()),
                 _ => "Static".to_owned(),
             }
         };
+
+        let status_text = self
+            .status_override
+            .as_deref()
+            .or(slot.hid_error.as_deref())
+            .unwrap_or(&self.snap.status_msg);
 
         let toolbar = container(
             row![
@@ -938,7 +488,7 @@ impl GuiApp {
                 toolbar_button("+", BG_CHROME, Message::ChangeLedCount(1)),
                 text(format!("Pace: {pace_label}")).size(12).color(FG_MUTED),
                 horizontal_space(),
-                text(&self.status_msg).size(11).color(FG_MUTED),
+                text(status_text).size(11).color(FG_MUTED),
                 if autostart::is_supported() {
                     let label = if self.autostart_enabled {
                         "Auto-start: On"
@@ -954,11 +504,7 @@ impl GuiApp {
                 } else {
                     Element::from(horizontal_space().width(Length::Fixed(0.0)))
                 },
-                if self.tray.is_some() {
-                    Element::from(toolbar_button("Tray", BG_CHROME, Message::HideToTray))
-                } else {
-                    Element::from(horizontal_space().width(Length::Fixed(0.0)))
-                },
+                toolbar_button("Tray", BG_CHROME, Message::CloseGuiToTray),
             ]
             .spacing(6)
             .padding([5, 10]),
@@ -969,60 +515,19 @@ impl GuiApp {
             ..container::Style::default()
         });
 
-        let n = slot.preview.len();
-        let (dot_size, dot_gap) = if n <= 24 {
-            (22.0_f32, 8.0_f32)
-        } else if n <= 48 {
-            (14.0_f32, 4.0_f32)
-        } else {
-            (7.0_f32, 2.0_f32)
-        };
-        let mut led_row = row![].spacing(dot_gap).align_y(Alignment::Center);
-        for px in &slot.preview {
-            let color = Color::from_rgb8(px.r, px.g, px.b);
-            let dot = container(
-                horizontal_space()
-                    .width(Length::Fixed(dot_size))
-                    .height(Length::Fixed(dot_size)),
-            )
-            .style(move |_theme| container::Style {
-                background: Some(Background::Color(color)),
-                border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
-                    width: 1.0,
-                    radius: (dot_size * 0.5).into(),
-                },
-                ..container::Style::default()
-            });
-            led_row = led_row.push(dot);
-        }
-
-        let preview_canvas = container(
-            container(led_row)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(|_theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.08, 0.085, 0.095))),
-                    border: Border {
-                        color: BORDER_SUBTLE,
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..container::Style::default()
-                }),
+        let preview_bar = container(
+            canvas::Canvas::new(LedPreviewCanvas {
+                leds: slot.preview_rgb(),
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(72.0)),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(72.0))
-        .padding([8, 10])
         .style(|_theme| container::Style {
-            background: Some(Background::Color(BG_CHROME)),
+            background: Some(Background::Color(Color::from_rgb(0.08, 0.085, 0.095))),
             ..container::Style::default()
         });
 
-        // Left sidebar: Devices (each showing its own running script) + Scripts
         let mut sidebar_items: Vec<Element<'_, Message>> = Vec::new();
         sidebar_items.push(
             row![
@@ -1033,16 +538,16 @@ impl GuiApp {
             .padding([4, 8])
             .into(),
         );
-        for (idx, s) in self.slots.iter().enumerate() {
-            let active = idx == self.selected_slot;
+        for s in &self.snap.slots {
+            let active = Some(&s.id) == self.snap.selected_device_id.as_ref();
             let dot = if s.playing { "●" } else { "○" };
             let sub = format!("{dot} {}", s.script_label());
             sidebar_items.push(device_button(
-                &s.info.name,
+                &s.name,
                 &sub,
                 s.playing,
                 active,
-                Message::SelectDevice(idx),
+                Message::SelectDevice(s.id.clone()),
             ));
         }
 
@@ -1066,12 +571,12 @@ impl GuiApp {
             .padding([2, 8])
             .into(),
         );
-        for name in self.persisted.profile_names() {
-            let active = self.persisted.active_profile.as_deref() == Some(name.as_str());
+        for name in &self.snap.profiles {
+            let active = self.snap.active_profile.as_deref() == Some(name.as_str());
             sidebar_items.push(
                 row![
-                    sidebar_button(&name, active, Message::ApplyProfile(name.clone())),
-                    toolbar_button("×", BG_SIDEBAR, Message::DeleteProfile(name)),
+                    sidebar_button(name, active, Message::ApplyProfile(name.clone())),
+                    toolbar_button("×", BG_SIDEBAR, Message::DeleteProfile(name.clone())),
                 ]
                 .spacing(2)
                 .padding([0, 4])
@@ -1099,7 +604,7 @@ impl GuiApp {
             .padding([2, 8])
             .into(),
         );
-        for (idx, sched) in self.persisted.schedules.iter().enumerate() {
+        for (idx, sched) in self.snap.schedules.iter().enumerate() {
             let label = format!("{} → {}", sched.time_label(), sched.profile);
             sidebar_items.push(
                 row![
@@ -1143,7 +648,6 @@ impl GuiApp {
                 ..container::Style::default()
             });
 
-        // Right pane: Script editor + optional error banner
         let editor = text_editor(&self.editor_content)
             .font(Font::MONOSPACE)
             .size(13)
@@ -1151,7 +655,6 @@ impl GuiApp {
             .on_action(Message::EditorAction);
 
         let mut right_col = column![editor].width(Length::Fill).height(Length::Fill);
-
         if let Some(ref err) = slot.script_error {
             let banner = container(text(err).size(12).color(FG_TEXT))
                 .width(Length::Fill)
@@ -1167,16 +670,17 @@ impl GuiApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let running_count = self.slots.iter().filter(|s| s.playing).count();
+        let running_count = self.snap.slots.iter().filter(|s| s.playing).count();
         let dir_str = self.scripts_dir.display().to_string();
         let status_bar = container(
             row![
                 text(format!("Scripts: {dir_str}")).size(11).color(FG_MUTED),
                 horizontal_space(),
                 text(format!(
-                    "Active: {running_count}/{} device(s)  |  Editing: {}",
-                    self.slots.len(),
-                    slot.info.name
+                    "Daemon RPC: {}  |  Active: {running_count}/{}  |  Editing: {}",
+                    self.client.addr(),
+                    self.snap.slots.len(),
+                    slot.name
                 ))
                 .size(11)
                 .color(FG_MUTED),
@@ -1193,7 +697,7 @@ impl GuiApp {
             column![
                 toolbar,
                 horizontal_rule(1),
-                preview_canvas,
+                preview_bar,
                 horizontal_rule(1),
                 body,
                 horizontal_rule(1),
@@ -1212,6 +716,76 @@ impl GuiApp {
     }
 }
 
+struct LedPreviewCanvas {
+    leds: Vec<Rgb>,
+}
+
+impl Program<Message> for LedPreviewCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let n = self.leds.len();
+        if n == 0 {
+            return vec![frame.into_geometry()];
+        }
+        let pad_x = 24.0_f32;
+        let usable_w = (bounds.width - pad_x * 2.0).max(1.0);
+        let step = usable_w / n as f32;
+        let radius = (step * 0.36).clamp(5.0, 16.0);
+        let cy = bounds.height * 0.5;
+
+        for (i, px) in self.leds.iter().enumerate() {
+            let cx = pad_x + (i as f32 + 0.5) * step;
+            let color = Color::from_rgb8(px.r, px.g, px.b);
+            let glow = Color { a: 0.28, ..color };
+            frame.fill(&Path::circle(Point::new(cx, cy), radius * 1.45), glow);
+            frame.fill(&Path::circle(Point::new(cx, cy), radius), color);
+            frame.stroke(
+                &Path::circle(Point::new(cx, cy), radius),
+                canvas::Stroke::default()
+                    .with_width(1.0)
+                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.18)),
+            );
+        }
+
+        frame.stroke(
+            &Path::rectangle(
+                Point::new(8.0, 8.0),
+                Size::new(
+                    (bounds.width - 16.0).max(1.0),
+                    (bounds.height - 16.0).max(1.0),
+                ),
+            ),
+            canvas::Stroke::default()
+                .with_width(1.0)
+                .with_color(BORDER_SUBTLE),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+fn fallback_snapshot(scripts_dir: &std::path::Path, msg: String) -> DaemonSnapshot {
+    DaemonSnapshot {
+        scripts_dir: scripts_dir.to_path_buf(),
+        dry_run_only: true,
+        selected_device_id: None,
+        active_profile: None,
+        profiles: Vec::new(),
+        schedules: Vec::new(),
+        slots: Vec::new(),
+        status_msg: msg,
+    }
+}
+
 fn toolbar_button<'a>(label: &'a str, bg_color: Color, msg: Message) -> Element<'a, Message> {
     button(text(label).size(12).color(FG_TEXT))
         .padding([3, 10])
@@ -1226,7 +800,7 @@ fn toolbar_button<'a>(label: &'a str, bg_color: Color, msg: Message) -> Element<
                 border: Border {
                     color: BORDER_SUBTLE,
                     width: 1.0,
-                    radius: 2.0.into(),
+                    radius: 3.0.into(),
                 },
                 ..button::Style::default()
             }
@@ -1249,13 +823,13 @@ fn device_button<'a>(
     };
     button(
         column![
-            text(name.to_owned()).size(12).color(FG_TEXT),
+            text(name.to_owned()).size(11).color(FG_TEXT),
             text(sub.to_owned()).size(10).color(sub_color),
         ]
         .spacing(1),
     )
     .width(Length::Fill)
-    .padding([5, 10])
+    .padding([4, 8])
     .style(move |_theme, status| {
         let bg = if active {
             BG_SELECTED
@@ -1309,23 +883,21 @@ fn sidebar_button<'a>(label: &str, active: bool, msg: Message) -> Element<'a, Me
 fn fast_exit() -> Task<Message> {
     #[cfg(not(test))]
     {
-        klar_rgb_core::diag::info("clean exit");
+        klar_rgb_core::diag::info("gui client exit");
         std::process::exit(0);
     }
     #[cfg(test)]
     iced::exit()
 }
 
-/// Launch the cross-platform `iced` GUI frontend.
-pub fn run(cfg: GuiConfig) -> iced::Result {
+/// Launch the on-demand `wgpu` GUI client connected to the running daemon over localhost RPC.
+pub fn run_gui_client(cfg: GuiClientConfig) -> iced::Result {
     let icon = window::icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
-    let visible = !cfg.start_minimized;
     iced::application(GuiApp::title, GuiApp::update, GuiApp::view)
         .subscription(GuiApp::subscription)
         .theme(|_| Theme::Dark)
         .window(window::Settings {
             icon,
-            visible,
             exit_on_close_request: false,
             ..window::Settings::default()
         })
@@ -1338,93 +910,46 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn gui_seeds_starter_scripts_and_ticks_multiple_slots_independently() {
+    fn gui_client_controls_daemon_profiles_and_scripts_over_rpc() {
         let dir = TempDir::new().unwrap();
-        let (mut app, _task) = GuiApp::new(GuiConfig {
-            scripts_dir: dir.path().to_path_buf(),
-            initial_script: None,
+        let scripts_dir = dir.path().join("scripts");
+        let server = DaemonServer::start(DaemonConfig {
+            scripts_dir: scripts_dir.clone(),
             dry_run: true,
             led_count: 10,
-            start_minimized: false,
+        })
+        .unwrap();
+
+        let (mut app, _task) = GuiApp::new(GuiClientConfig {
+            client: RpcClient::new(server.addr()),
+            scripts_dir,
         });
         assert!(!app.scripts.is_empty());
-        assert!(app.active_slot().script_error.is_none());
-        std::thread::sleep(Duration::from_millis(50));
-        let _ = app.update(Message::PreviewTick);
-        assert_eq!(app.active_slot().preview.len(), 10);
-    }
+        assert_eq!(app.active_slot().unwrap().led_count, 10);
 
-    #[test]
-    fn gui_persists_and_restores_script_led_count_and_play_state() {
-        let dir = TempDir::new().unwrap();
-        let scripts_dir = dir.path().join("scripts");
-
-        // Session 1: change script, LED count, and pause
-        let chosen_script = {
-            let (mut app, _task) = GuiApp::new(GuiConfig {
-                scripts_dir: scripts_dir.clone(),
-                initial_script: None,
-                dry_run: true,
-                led_count: 10,
-                start_minimized: false,
-            });
-            let target = app.scripts.last().unwrap().clone();
-            let _ = app.update(Message::SelectScript(target.clone()));
-            let _ = app.update(Message::ChangeLedCount(7)); // 10 -> 17
-            let _ = app.update(Message::TogglePlay); // true -> false
-            assert!(!app.active_slot().playing);
-            assert_eq!(app.active_slot().led_count, 17);
-            target
-        };
-
-        // Session 2: reopen and verify restoration from state.json
-        let (app2, _task2) = GuiApp::new(GuiConfig {
-            scripts_dir,
-            initial_script: None,
-            dry_run: true,
-            led_count: 10,
-            start_minimized: false,
-        });
-        assert_eq!(app2.active_slot().script_path, Some(chosen_script));
-        assert_eq!(app2.active_slot().led_count, 17);
-        assert!(!app2.active_slot().playing);
-    }
-
-    #[test]
-    fn gui_saves_switches_and_deletes_profiles() {
-        let dir = TempDir::new().unwrap();
-        let scripts_dir = dir.path().join("scripts");
-        let (mut app, _task) = GuiApp::new(GuiConfig {
-            scripts_dir,
-            initial_script: None,
-            dry_run: true,
-            led_count: 10,
-            start_minimized: false,
-        });
+        // Save Profile A with 12 LEDs
         let first = app.scripts.first().unwrap().clone();
         let last = app.scripts.last().unwrap().clone();
-
-        // Save Profile A with first script & 12 LEDs
         let _ = app.update(Message::SelectScript(first.clone()));
-        let _ = app.update(Message::ChangeLedCount(2)); // 10 -> 12
+        let _ = app.update(Message::ChangeLedCount(2));
         let _ = app.update(Message::ProfileNameChanged("Work".to_owned()));
         let _ = app.update(Message::SaveProfile);
 
-        // Save Profile B with last script & 20 LEDs
-        let _ = app.update(Message::SelectScript(last.clone()));
-        let _ = app.update(Message::ChangeLedCount(8)); // 12 -> 20
+        // Save Profile B with 20 LEDs
+        let _ = app.update(Message::SelectScript(last));
+        let _ = app.update(Message::ChangeLedCount(8));
         let _ = app.update(Message::ProfileNameChanged("Gaming".to_owned()));
         let _ = app.update(Message::SaveProfile);
-        assert_eq!(app.active_slot().led_count, 20);
+        assert_eq!(app.active_slot().unwrap().led_count, 20);
 
-        // Switch back to Work -> restores first script & 12 LEDs
+        // Switch back to Work over RPC
         let _ = app.update(Message::ApplyProfile("Work".to_owned()));
-        assert_eq!(app.active_slot().script_path, Some(first));
-        assert_eq!(app.active_slot().led_count, 12);
-        assert_eq!(app.persisted.active_profile.as_deref(), Some("Work"));
+        assert_eq!(app.active_slot().unwrap().script_path, Some(first));
+        assert_eq!(app.active_slot().unwrap().led_count, 12);
+        assert_eq!(app.snap.active_profile.as_deref(), Some("Work"));
 
         // Delete Work
         let _ = app.update(Message::DeleteProfile("Work".to_owned()));
-        assert_eq!(app.persisted.profile_names(), vec!["Gaming".to_owned()]);
+        assert_eq!(app.snap.profiles, vec!["Gaming".to_owned()]);
     }
 }

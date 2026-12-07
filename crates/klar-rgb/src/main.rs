@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use klar_rgb_core::{
-    AsyncRgbWorker, DryRunDevice, LedStrip, RgbOutput, ScriptRunner, default_scripts_dir, diag,
-    list_hid_devices, open_device,
+    AsyncRgbWorker, DaemonConfig, DryRunDevice, LedStrip, RgbOutput, RpcClient, ScriptRunner,
+    default_addr_path, default_scripts_dir, diag, list_hid_devices, open_device,
 };
-use klar_rgb_gui::GuiConfig;
+use klar_rgb_gui::GuiClientConfig;
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console() {
@@ -39,7 +39,7 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 30)]
     leds: usize,
 
-    /// Start hidden in the system tray (used by Windows auto-start)
+    /// Start as the headless system-tray daemon (no GPU/GUI memory loaded)
     #[arg(long)]
     minimized: bool,
 
@@ -71,6 +71,8 @@ enum Sub {
         #[arg(long)]
         duration: Option<f64>,
     },
+    /// Run the headless tray daemon directly (alias for `--minimized`)
+    Daemon,
 }
 
 fn main() -> ExitCode {
@@ -105,24 +107,97 @@ fn main() -> ExitCode {
         Some(Sub::Run { script, duration }) => {
             run_headless(script, cli.dry_run, cli.leds, duration)
         }
+        Some(Sub::Daemon) => {
+            let scripts_dir = cli.scripts_dir.unwrap_or_else(default_scripts_dir);
+            run_daemon_entry(scripts_dir, cli.dry_run, cli.leds)
+        }
+        None if cli.minimized => {
+            let scripts_dir = cli.scripts_dir.unwrap_or_else(default_scripts_dir);
+            run_daemon_entry(scripts_dir, cli.dry_run, cli.leds)
+        }
         None => {
             let scripts_dir = cli.scripts_dir.unwrap_or_else(default_scripts_dir);
-            let cfg = GuiConfig {
-                scripts_dir,
-                initial_script: None,
-                dry_run: cli.dry_run,
-                led_count: cli.leds,
-                start_minimized: cli.minimized,
+            let client = match ensure_daemon_running(&scripts_dir, cli.dry_run, cli.leds) {
+                Ok(c) => c,
+                Err(e) => {
+                    diag::error(&format!("failed to connect to daemon: {e}"));
+                    eprintln!("klar-rgb: {e}");
+                    return ExitCode::FAILURE;
+                }
             };
-            if let Err(e) = klar_rgb_gui::run(cfg) {
+            let cfg = GuiClientConfig {
+                client,
+                scripts_dir,
+            };
+            if let Err(e) = klar_rgb_gui::run_gui_client(cfg) {
                 diag::error(&format!("gui exited with error: {e}"));
                 eprintln!("klar-rgb: {e}");
                 return ExitCode::FAILURE;
             }
-            diag::info("clean exit");
+            diag::info("gui client closed");
             ExitCode::SUCCESS
         }
     }
+}
+
+fn run_daemon_entry(scripts_dir: PathBuf, dry_run: bool, leds: usize) -> ExitCode {
+    let addr_path = default_addr_path(&scripts_dir);
+    if RpcClient::from_addr_file(&addr_path).is_some() {
+        diag::info("daemon already running; exiting duplicate instance");
+        return ExitCode::SUCCESS;
+    }
+    let cfg = DaemonConfig {
+        scripts_dir,
+        dry_run,
+        led_count: leds,
+    };
+    if let Err(e) = klar_rgb_gui::run_tray_daemon(cfg) {
+        diag::error(&format!("daemon exited with error: {e}"));
+        eprintln!("klar-rgb daemon: {e}");
+        return ExitCode::FAILURE;
+    }
+    diag::info("daemon clean exit");
+    ExitCode::SUCCESS
+}
+
+fn ensure_daemon_running(
+    scripts_dir: &std::path::Path,
+    dry_run: bool,
+    leds: usize,
+) -> Result<RpcClient, String> {
+    let addr_path = default_addr_path(scripts_dir);
+    if let Some(client) = RpcClient::from_addr_file(&addr_path) {
+        return Ok(client);
+    }
+
+    // Spawn `klar-rgb --minimized` as a detached background daemon process
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate executable: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--minimized")
+        .arg("--scripts-dir")
+        .arg(scripts_dir)
+        .arg("--leds")
+        .arg(leds.to_string());
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn klar-rgb daemon: {e}"))?;
+
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(client) = RpcClient::from_addr_file(&addr_path) {
+            return Ok(client);
+        }
+    }
+    Err("timed out waiting for klar-rgb daemon to start".to_owned())
 }
 
 fn run_headless(script: PathBuf, dry_run: bool, leds: usize, duration: Option<f64>) -> ExitCode {
