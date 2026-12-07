@@ -9,7 +9,8 @@ pub mod state;
 pub mod transport;
 
 pub use device::{
-    AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, RgbOutput, list_hid_devices, open_device,
+    AsyncRgbWorker, DeviceInfo, DeviceKind, DryRunDevice, RgbOutput, WorkerSnapshot,
+    list_hid_devices, open_device,
 };
 pub use drivers::{AlienwareMonitorDevice, AsusAuraUsbDevice, DRIVERS, HidDriver, RazerUsbDevice};
 pub use error::CoreError;

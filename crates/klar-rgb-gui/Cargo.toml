@@ -8,7 +8,6 @@ description = "Cross-platform iced GUI with live LED preview and script editor f
 [dependencies]
 klar-rgb-core.workspace = true
 iced.workspace = true
-tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.52", features = [

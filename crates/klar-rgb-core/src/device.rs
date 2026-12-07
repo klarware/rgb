@@ -1,9 +1,11 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::drivers::DRIVERS;
 use crate::error::CoreError;
-use crate::led::Rgb;
+use crate::led::{LedStrip, Rgb};
+use crate::script::ScriptRunner;
 use crate::transport::enumerate_hid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +104,24 @@ pub fn open_device(info: &DeviceInfo) -> Result<Box<dyn RgbOutput>, CoreError> {
 // Non-blocking background RGB worker (latest-frame coalescing)
 // ---------------------------------------------------------------------------
 
+/// Snapshot of a worker's latest rendered preview and status (single lock acquisition).
+#[derive(Debug, Clone)]
+pub struct WorkerSnapshot {
+    pub preview: Vec<Rgb>,
+    pub last_interval: Option<Duration>,
+    pub script_error: Option<String>,
+    pub hid_error: Option<String>,
+}
+
 struct WorkerState {
     pending_frame: Option<Vec<Rgb>>,
+    script: Option<Arc<ScriptRunner>>,
+    playing: bool,
+    led_count: usize,
+    script_version: u64,
+    preview: Vec<Rgb>,
+    last_interval: Option<Duration>,
+    script_error: Option<String>,
     last_error: Option<String>,
     shutdown: bool,
 }
@@ -113,8 +131,9 @@ struct WorkerShared {
     cvar: Condvar,
 }
 
-/// Non-blocking background thread that owns an `RgbOutput` and always sends only
-/// the latest queued frame (dropping stale intermediate frames so the GUI never stutters).
+/// Non-blocking background thread that owns an `RgbOutput` (and optionally evaluates
+/// a `ScriptRunner` against a shared monotonic `Instant` clock), keeping script
+/// evaluation and USB HID I/O completely off the GUI thread.
 pub struct AsyncRgbWorker {
     info: DeviceInfo,
     shared: Arc<WorkerShared>,
@@ -122,11 +141,28 @@ pub struct AsyncRgbWorker {
 }
 
 impl AsyncRgbWorker {
-    pub fn spawn(mut output: Box<dyn RgbOutput>) -> Self {
+    pub fn spawn(output: Box<dyn RgbOutput>) -> Self {
+        let count = output.info().default_led_count.clamp(1, 120);
+        Self::spawn_with_clock(output, Instant::now(), count)
+    }
+
+    pub fn spawn_with_clock(
+        mut output: Box<dyn RgbOutput>,
+        start_time: Instant,
+        initial_led_count: usize,
+    ) -> Self {
         let info = output.info().clone();
+        let count = initial_led_count.clamp(1, 120);
         let shared = Arc::new(WorkerShared {
             state: Mutex::new(WorkerState {
                 pending_frame: None,
+                script: None,
+                playing: false,
+                led_count: count,
+                script_version: 0,
+                preview: vec![Rgb::BLACK; count],
+                last_interval: None,
+                script_error: None,
                 last_error: None,
                 shutdown: false,
             }),
@@ -134,33 +170,106 @@ impl AsyncRgbWorker {
         });
         let bg = Arc::clone(&shared);
         let handle = thread::spawn(move || {
+            let strip = LedStrip::new(count);
+            let mut seen_version = 0u64;
+            let mut next_wake: Option<Instant> = None;
+
             loop {
-                let frame = {
+                enum Work {
+                    ManualFrame(Vec<Rgb>),
+                    RunScript(Arc<ScriptRunner>, usize),
+                    Exit,
+                }
+
+                let work = {
                     let Ok(mut guard) = bg.state.lock() else {
                         break;
                     };
-                    while guard.pending_frame.is_none() && !guard.shutdown {
+                    loop {
+                        if let Some(frame) = guard.pending_frame.take() {
+                            break Work::ManualFrame(frame);
+                        }
+                        if guard.shutdown {
+                            break Work::Exit;
+                        }
+                        if guard.playing
+                            && let Some(ref runner) = guard.script
+                        {
+                            let version_changed = guard.script_version != seen_version;
+                            let due = next_wake.is_some_and(|w| Instant::now() >= w);
+                            if version_changed || due {
+                                seen_version = guard.script_version;
+                                break Work::RunScript(Arc::clone(runner), guard.led_count);
+                            }
+                            if let Some(deadline) = next_wake {
+                                let wait_for = deadline.saturating_duration_since(Instant::now());
+                                let Ok((g, _)) = bg.cvar.wait_timeout(guard, wait_for) else {
+                                    return;
+                                };
+                                guard = g;
+                                continue;
+                            }
+                        } else {
+                            // Paused or no script: reset next_wake so resuming ticks immediately
+                            next_wake = None;
+                        }
                         let Ok(g) = bg.cvar.wait(guard) else {
                             return;
                         };
                         guard = g;
                     }
-                    let frame = guard.pending_frame.take();
-                    if frame.is_none() && guard.shutdown {
-                        break;
-                    }
-                    frame
                 };
-                if let Some(leds) = frame {
-                    let res = output.apply(&leds);
-                    let new_err = res.err().map(|e| e.to_string());
-                    if let Ok(mut guard) = bg.state.lock() {
-                        if let Some(ref e) = new_err
-                            && guard.last_error.as_deref() != Some(e.as_str())
-                        {
-                            crate::diag::error(&format!("[{}] {e}", output.info().name));
+
+                match work {
+                    Work::Exit => break,
+                    Work::ManualFrame(leds) => {
+                        let res = output.apply(&leds);
+                        let new_err = res.err().map(|e| e.to_string());
+                        if let Ok(mut guard) = bg.state.lock() {
+                            if let Some(ref e) = new_err
+                                && guard.last_error.as_deref() != Some(e.as_str())
+                            {
+                                crate::diag::error(&format!("[{}] {e}", output.info().name));
+                            }
+                            guard.last_error = new_err;
                         }
-                        guard.last_error = new_err;
+                    }
+                    Work::RunScript(runner, led_count) => {
+                        if strip.len() != led_count {
+                            strip.resize(led_count);
+                        }
+                        let t = start_time.elapsed().as_secs_f64();
+                        match runner.tick(t, &strip) {
+                            Ok(next_delay) => {
+                                let leds = strip.snapshot();
+                                if let Ok(mut guard) = bg.state.lock() {
+                                    guard.preview = leds.clone();
+                                    guard.last_interval = next_delay;
+                                    guard.script_error = None;
+                                }
+                                let res = output.apply(&leds);
+                                let new_err = res.err().map(|e| e.to_string());
+                                if let Ok(mut guard) = bg.state.lock() {
+                                    if let Some(ref e) = new_err
+                                        && guard.last_error.as_deref() != Some(e.as_str())
+                                    {
+                                        crate::diag::error(&format!(
+                                            "[{}] {e}",
+                                            output.info().name
+                                        ));
+                                    }
+                                    guard.last_error = new_err;
+                                }
+                                next_wake = next_delay.map(|d| Instant::now() + d);
+                            }
+                            Err(e) => {
+                                if let Ok(mut guard) = bg.state.lock() {
+                                    guard.script_error = Some(e.to_string());
+                                    guard.last_interval = None;
+                                }
+                                next_wake = None;
+                            }
+                        }
                     }
                 }
             }
@@ -176,12 +285,61 @@ impl AsyncRgbWorker {
         &self.info
     }
 
-    /// Queue the latest frame for the background thread (overwriting any unsent older frame).
+    /// Queue a manual frame for the background thread (used by CLI headless mode).
     pub fn send(&self, leds: Vec<Rgb>) {
         if let Ok(mut guard) = self.shared.state.lock() {
             guard.pending_frame = Some(leds);
             self.shared.cvar.notify_one();
         }
+    }
+
+    /// Assign a compiled script to run on this worker's background thread.
+    pub fn set_script(&self, runner: Arc<ScriptRunner>) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.script = Some(runner);
+            guard.script_error = None;
+            guard.script_version = guard.script_version.wrapping_add(1);
+            self.shared.cvar.notify_one();
+        }
+    }
+
+    /// Start or pause script execution on this worker's background thread.
+    pub fn set_playing(&self, playing: bool) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.playing = playing;
+            guard.script_version = guard.script_version.wrapping_add(1);
+            self.shared.cvar.notify_one();
+        }
+    }
+
+    /// Update LED strip length and trigger an immediate re-render.
+    pub fn set_led_count(&self, count: usize) {
+        let clamped = count.clamp(1, 120);
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.led_count = clamped;
+            guard.preview.resize(clamped, Rgb::BLACK);
+            guard.script_version = guard.script_version.wrapping_add(1);
+            self.shared.cvar.notify_one();
+        }
+    }
+
+    /// Read the latest preview and status without stalling the worker thread.
+    pub fn snapshot(&self) -> WorkerSnapshot {
+        self.shared
+            .state
+            .lock()
+            .map(|g| WorkerSnapshot {
+                preview: g.preview.clone(),
+                last_interval: g.last_interval,
+                script_error: g.script_error.clone(),
+                hid_error: g.last_error.clone(),
+            })
+            .unwrap_or_else(|_| WorkerSnapshot {
+                preview: Vec::new(),
+                last_interval: None,
+                script_error: None,
+                hid_error: None,
+            })
     }
 
     pub fn last_error(&self) -> Option<String> {

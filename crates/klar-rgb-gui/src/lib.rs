@@ -3,6 +3,7 @@ mod tray;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tray::{SystemTray, TrayEvent, trim_working_set};
@@ -19,10 +20,9 @@ use iced::{
     Subscription, Task, Theme, mouse, time, window,
 };
 use klar_rgb_core::{
-    AppState, AsyncRgbWorker, DeviceInfo, DeviceKind, DeviceState, DryRunDevice, LedStrip,
-    ProfileScheduler, Rgb, ScriptRunner, default_state_path, encode_script_path,
-    ensure_scripts_dir, list_hid_devices, list_scripts, local_time_hm, open_device, parse_hhmm,
-    resolve_script_path,
+    AppState, AsyncRgbWorker, DeviceInfo, DeviceKind, DeviceState, DryRunDevice, ProfileScheduler,
+    Rgb, ScriptRunner, default_state_path, encode_script_path, ensure_scripts_dir,
+    list_hid_devices, list_scripts, local_time_hm, open_device, parse_hhmm, resolve_script_path,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-rgb-64.rgba");
@@ -49,10 +49,7 @@ pub struct GuiConfig {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Tick {
-        slot_idx: usize,
-        expected_gen: u64,
-    },
+    PreviewTick,
     CheckHotReload,
     SelectScript(PathBuf),
     NewScript,
@@ -87,29 +84,38 @@ struct DeviceSlot {
     worker: Option<AsyncRgbWorker>,
     script_path: Option<PathBuf>,
     script_mtime: Option<SystemTime>,
-    runner: Option<ScriptRunner>,
+    runner: Option<Arc<ScriptRunner>>,
     script_error: Option<String>,
-    strip: LedStrip,
     preview: Vec<Rgb>,
     led_count: usize,
     last_interval: Option<Duration>,
-    tick_gen: u64,
     playing: bool,
 }
 
 impl DeviceSlot {
-    fn new(info: DeviceInfo, led_count: usize, auto_connect: bool) -> (Self, Option<String>) {
+    fn new(
+        info: DeviceInfo,
+        led_count: usize,
+        auto_connect: bool,
+        start_time: Instant,
+    ) -> (Self, Option<String>) {
         let count = led_count.clamp(1, 120);
         let (worker, playing, err_msg) = if auto_connect {
             if info.is_dry_run {
-                (
-                    Some(AsyncRgbWorker::spawn(Box::new(DryRunDevice::new(count)))),
-                    true,
-                    None,
-                )
+                let w = AsyncRgbWorker::spawn_with_clock(
+                    Box::new(DryRunDevice::new(count)),
+                    start_time,
+                    count,
+                );
+                w.set_playing(true);
+                (Some(w), true, None)
             } else {
                 match open_device(&info) {
-                    Ok(dev) => (Some(AsyncRgbWorker::spawn(dev)), true, None),
+                    Ok(dev) => {
+                        let w = AsyncRgbWorker::spawn_with_clock(dev, start_time, count);
+                        w.set_playing(true);
+                        (Some(w), true, None)
+                    }
                     Err(e) => (None, false, Some(format!("{}: {e}", info.name))),
                 }
             }
@@ -124,33 +130,34 @@ impl DeviceSlot {
             script_mtime: None,
             runner: None,
             script_error: None,
-            strip: LedStrip::new(count),
             preview: vec![Rgb::BLACK; count],
             led_count: count,
             last_interval: None,
-            tick_gen: 0,
             playing,
         };
         (slot, err_msg)
     }
 
-    fn ensure_connected(&mut self) -> Result<(), String> {
+    fn ensure_connected(&mut self, start_time: Instant) -> Result<(), String> {
         if self.worker.is_some() {
             return Ok(());
         }
-        if self.info.is_dry_run {
-            self.worker = Some(AsyncRgbWorker::spawn(Box::new(DryRunDevice::new(
+        let w = if self.info.is_dry_run {
+            AsyncRgbWorker::spawn_with_clock(
+                Box::new(DryRunDevice::new(self.led_count)),
+                start_time,
                 self.led_count,
-            ))));
-            return Ok(());
+            )
+        } else {
+            let dev = open_device(&self.info).map_err(|e| format!("Open failed: {e}"))?;
+            AsyncRgbWorker::spawn_with_clock(dev, start_time, self.led_count)
+        };
+        if let Some(ref runner) = self.runner {
+            w.set_script(Arc::clone(runner));
         }
-        match open_device(&self.info) {
-            Ok(dev) => {
-                self.worker = Some(AsyncRgbWorker::spawn(dev));
-                Ok(())
-            }
-            Err(e) => Err(format!("Open failed: {e}")),
-        }
+        w.set_playing(self.playing);
+        self.worker = Some(w);
+        Ok(())
     }
 
     fn assign_script(&mut self, path: PathBuf, src: &str) {
@@ -162,14 +169,45 @@ impl DeviceSlot {
     fn compile_source(&mut self, src: &str) {
         match ScriptRunner::compile(src) {
             Ok(runner) => {
-                self.runner = Some(runner);
+                let arc = Arc::new(runner);
+                if let Some(ref w) = self.worker {
+                    w.set_script(Arc::clone(&arc));
+                }
+                self.runner = Some(arc);
                 self.script_error = None;
-                self.tick_gen = self.tick_gen.wrapping_add(1);
             }
             Err(e) => {
                 self.script_error = Some(e.to_string());
             }
         }
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+        if let Some(ref w) = self.worker {
+            w.set_playing(playing);
+        }
+    }
+
+    fn set_led_count(&mut self, count: usize) {
+        let clamped = count.clamp(1, 120);
+        self.led_count = clamped;
+        self.preview.resize(clamped, Rgb::BLACK);
+        if let Some(ref w) = self.worker {
+            w.set_led_count(clamped);
+        }
+    }
+
+    fn sync_from_worker(&mut self) -> Option<String> {
+        let snap = self.worker.as_ref()?.snapshot();
+        if !snap.preview.is_empty() {
+            self.preview = snap.preview;
+        }
+        self.last_interval = snap.last_interval;
+        if snap.script_error.is_some() {
+            self.script_error = snap.script_error;
+        }
+        snap.hid_error
     }
 
     fn script_label(&self) -> String {
@@ -194,6 +232,7 @@ struct GuiApp {
     status_msg: String,
     dry_run_only: bool,
     tray: Option<SystemTray>,
+    window_hidden: bool,
     autostart_enabled: bool,
     profile_name_input: String,
     schedule_time_input: String,
@@ -202,6 +241,7 @@ struct GuiApp {
 
 impl GuiApp {
     fn new(cfg: GuiConfig) -> (Self, Task<Message>) {
+        let start_time = Instant::now();
         let scripts = ensure_scripts_dir(&cfg.scripts_dir).unwrap_or_default();
         let state_path = default_state_path(&cfg.scripts_dir);
         let persisted = AppState::load(&state_path);
@@ -234,6 +274,7 @@ impl GuiApp {
             },
             dry_leds,
             dry_auto,
+            start_time,
         );
         slots.push(dry_slot);
 
@@ -247,7 +288,7 @@ impl GuiApp {
             };
             let count = saved.and_then(|d| d.led_count).unwrap_or(default_count);
             let auto_play = !cfg.dry_run && saved.and_then(|d| d.playing).unwrap_or(true);
-            let (slot, err) = DeviceSlot::new(dev, count, auto_play);
+            let (slot, err) = DeviceSlot::new(dev, count, auto_play, start_time);
             if let Some(e) = err {
                 connect_errors.push(e);
             }
@@ -309,10 +350,11 @@ impl GuiApp {
             selected_slot,
             editor_content: text_editor::Content::new(),
             dirty: false,
-            start_time: Instant::now(),
+            start_time,
             status_msg,
             dry_run_only: cfg.dry_run,
             tray,
+            window_hidden: cfg.start_minimized,
             autostart_enabled,
             profile_name_input: String::new(),
             schedule_time_input: String::new(),
@@ -322,7 +364,6 @@ impl GuiApp {
         let cli_script = cfg.initial_script.filter(|p| p.is_file());
         let fallback_script = app.scripts.first().cloned();
 
-        let mut tasks = Vec::new();
         for idx in 0..app.slots.len() {
             let saved_script = app
                 .persisted
@@ -338,9 +379,6 @@ impl GuiApp {
                 && let Ok(src) = fs::read_to_string(&path)
             {
                 app.slots[idx].assign_script(path, &src);
-                if app.slots[idx].playing {
-                    tasks.push(app.run_slot_tick(idx));
-                }
             }
         }
         app.load_editor_from_selected_slot();
@@ -349,7 +387,7 @@ impl GuiApp {
             trim_working_set();
         }
 
-        (app, Task::batch(tasks))
+        (app, Task::none())
     }
 
     fn sync_tray_profiles(&self) {
@@ -369,20 +407,17 @@ impl GuiApp {
             ));
             return Task::none();
         }
-        let mut tasks = Vec::new();
+        let start_time = self.start_time;
         let mut applied_summary = Vec::new();
         for idx in 0..self.slots.len() {
             let dev_id = self.slots[idx].info.id.clone();
             let Some(saved) = self.persisted.devices.get(&dev_id).cloned() else {
                 continue;
             };
-            if let Some(count) = saved.led_count {
-                let clamped = count.clamp(1, 120);
-                if self.slots[idx].led_count != clamped {
-                    self.slots[idx].led_count = clamped;
-                    self.slots[idx].strip.resize(clamped);
-                    self.slots[idx].preview.resize(clamped, Rgb::BLACK);
-                }
+            if let Some(count) = saved.led_count
+                && self.slots[idx].led_count != count.clamp(1, 120)
+            {
+                self.slots[idx].set_led_count(count);
             }
             if let Some(ref script_ref) = saved.script {
                 match resolve_script_path(&self.scripts_dir, script_ref) {
@@ -400,19 +435,14 @@ impl GuiApp {
             }
             let want_play = saved.playing.unwrap_or(self.slots[idx].playing);
             if want_play && (!self.dry_run_only || self.slots[idx].info.is_dry_run) {
-                match self.slots[idx].ensure_connected() {
-                    Ok(()) => {
-                        self.slots[idx].playing = true;
-                        self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
-                        tasks.push(self.run_slot_tick(idx));
-                    }
+                match self.slots[idx].ensure_connected(start_time) {
+                    Ok(()) => self.slots[idx].set_playing(true),
                     Err(e) => klar_rgb_core::diag::error(&format!(
                         "profile '{name}' failed connecting {dev_id}: {e}"
                     )),
                 }
             } else {
-                self.slots[idx].playing = false;
-                self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                self.slots[idx].set_playing(false);
             }
             if !self.slots[idx].info.is_dry_run {
                 applied_summary.push(format!(
@@ -434,7 +464,7 @@ impl GuiApp {
             applied_summary.join(", ")
         ));
         self.status_msg = format!("Profile: {name}");
-        Task::batch(tasks)
+        Task::none()
     }
 
     fn save_state(&mut self) {
@@ -479,64 +509,21 @@ impl GuiApp {
         }
     }
 
-    fn run_slot_tick(&mut self, slot_idx: usize) -> Task<Message> {
-        let t = self.start_time.elapsed().as_secs_f64();
-        let Some(slot) = self.slots.get_mut(slot_idx) else {
-            return Task::none();
-        };
-        let Some(ref runner) = slot.runner else {
-            return Task::none();
-        };
-        match runner.tick(t, &slot.strip) {
-            Ok(next_delay) => {
-                slot.last_interval = next_delay;
-                slot.preview = slot.strip.snapshot();
-                if let Some(ref worker) = slot.worker {
-                    worker.send(slot.preview.clone());
-                    if let Some(err) = worker.last_error()
-                        && slot_idx == self.selected_slot
-                    {
-                        self.status_msg = format!("HID error ({}): {err}", slot.info.name);
-                    }
-                }
-                if slot.playing
-                    && let Some(delay) = next_delay
-                {
-                    let expected_gen = slot.tick_gen;
-                    return Task::perform(
-                        async move {
-                            tokio::time::sleep(delay).await;
-                        },
-                        move |_| Message::Tick {
-                            slot_idx,
-                            expected_gen,
-                        },
-                    );
-                }
-                Task::none()
-            }
-            Err(e) => {
-                slot.script_error = Some(e.to_string());
-                Task::none()
-            }
+    fn sync_selected_preview(&mut self) {
+        let idx = self.selected_slot;
+        if let Some(hid_err) = self.slots[idx].sync_from_worker() {
+            self.status_msg = format!("HID error ({}): {hid_err}", self.slots[idx].info.name);
         }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick {
-                slot_idx,
-                expected_gen,
-            } => {
-                if let Some(slot) = self.slots.get(slot_idx)
-                    && slot.playing
-                    && slot.tick_gen == expected_gen
-                {
-                    return self.run_slot_tick(slot_idx);
+            Message::PreviewTick => {
+                if !self.window_hidden {
+                    self.sync_selected_preview();
                 }
             }
             Message::CheckHotReload => {
-                let mut tasks = Vec::new();
                 let mut reloaded_selected = false;
                 for idx in 0..self.slots.len() {
                     if idx == self.selected_slot && self.dirty {
@@ -555,9 +542,6 @@ impl GuiApp {
                     {
                         self.slots[idx].script_mtime = Some(mtime);
                         self.slots[idx].compile_source(&src);
-                        if self.slots[idx].playing {
-                            tasks.push(self.run_slot_tick(idx));
-                        }
                         if idx == self.selected_slot {
                             self.editor_content = text_editor::Content::with_text(&src);
                             reloaded_selected = true;
@@ -566,11 +550,8 @@ impl GuiApp {
                 }
                 if reloaded_selected {
                     self.status_msg = "Hot-reloaded from disk".to_owned();
-                } else if let Some(ref worker) = self.active_slot().worker
-                    && let Some(err) = worker.last_error()
-                {
-                    self.status_msg =
-                        format!("HID error ({}): {err}", self.active_slot().info.name);
+                } else if !self.window_hidden {
+                    self.sync_selected_preview();
                 }
                 if !self.persisted.schedules.is_empty()
                     && let Some(hm) = local_time_hm()
@@ -582,13 +563,13 @@ impl GuiApp {
                     ));
                     let switch_task = self.apply_profile(&profile, "schedule");
                     self.status_msg = format!("Scheduled → {profile}");
-                    tasks.push(switch_task);
+                    return switch_task;
                 }
-                return Task::batch(tasks);
             }
             Message::SelectScript(path) => match fs::read_to_string(&path) {
                 Ok(src) => {
                     let idx = self.selected_slot;
+                    let start_time = self.start_time;
                     self.slots[idx].assign_script(path, &src);
                     self.editor_content = text_editor::Content::with_text(&src);
                     self.dirty = false;
@@ -598,15 +579,14 @@ impl GuiApp {
                         self.slots[idx].info.name
                     );
                     if !self.slots[idx].playing {
-                        if let Err(e) = self.slots[idx].ensure_connected() {
+                        if let Err(e) = self.slots[idx].ensure_connected(start_time) {
                             self.status_msg = e;
                             self.save_state();
                             return Task::none();
                         }
-                        self.slots[idx].playing = true;
+                        self.slots[idx].set_playing(true);
                     }
                     self.save_state();
-                    return self.run_slot_tick(idx);
                 }
                 Err(e) => {
                     self.slots[self.selected_slot].script_error =
@@ -639,8 +619,8 @@ impl GuiApp {
                 let existing_ids: Vec<String> =
                     self.slots.iter().map(|s| s.info.id.clone()).collect();
                 let mut added = 0usize;
-                let mut tasks = Vec::new();
                 let default_script = self.scripts.first().cloned();
+                let start_time = self.start_time;
                 for dev in list_hid_devices() {
                     if !existing_ids.contains(&dev.id) {
                         let saved = self.persisted.devices.get(&dev.id);
@@ -653,18 +633,13 @@ impl GuiApp {
                             .and_then(|d| d.script.as_deref())
                             .and_then(|s| resolve_script_path(&self.scripts_dir, s))
                             .or_else(|| default_script.clone());
-                        let (mut slot, _) = DeviceSlot::new(dev, count, auto_play);
+                        let (mut slot, _) = DeviceSlot::new(dev, count, auto_play, start_time);
                         if let Some(ref p) = script_path
                             && let Ok(src) = fs::read_to_string(p)
                         {
                             slot.assign_script(p.clone(), &src);
                         }
-                        let idx = self.slots.len();
-                        let should_run = slot.playing;
                         self.slots.push(slot);
-                        if should_run {
-                            tasks.push(self.run_slot_tick(idx));
-                        }
                         added += 1;
                     }
                 }
@@ -672,11 +647,11 @@ impl GuiApp {
                     "{} HID device(s) total ({added} new)",
                     self.slots.len().saturating_sub(1)
                 );
-                return Task::batch(tasks);
             }
             Message::SelectDevice(idx) => {
                 if idx < self.slots.len() {
                     self.selected_slot = idx;
+                    self.sync_selected_preview();
                     self.load_editor_from_selected_slot();
                     self.status_msg = format!("Selected: {}", self.slots[idx].info.name);
                     self.save_state();
@@ -701,58 +676,42 @@ impl GuiApp {
                     self.dirty = false;
 
                     // Reload this script on EVERY device currently using it!
-                    let mut tasks = Vec::new();
                     for idx in 0..self.slots.len() {
                         if self.slots[idx].script_path.as_ref() == Some(path) {
                             self.slots[idx].script_mtime = mtime;
                             self.slots[idx].compile_source(&src);
-                            if self.slots[idx].playing {
-                                tasks.push(self.run_slot_tick(idx));
-                            }
                         }
                     }
                     if self.slots[self.selected_slot].script_error.is_none() {
                         self.status_msg = "Saved & reloaded".to_owned();
                     }
-                    return Task::batch(tasks);
                 } else {
                     let idx = self.selected_slot;
                     self.slots[idx].compile_source(&src);
-                    if self.slots[idx].playing {
-                        return self.run_slot_tick(idx);
-                    }
                 }
             }
             Message::TogglePlay => {
                 let idx = self.selected_slot;
+                let start_time = self.start_time;
                 if self.slots[idx].playing {
-                    self.slots[idx].playing = false;
-                    self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                    self.slots[idx].set_playing(false);
                     self.status_msg = format!("Paused {}", self.slots[idx].info.name);
                     self.save_state();
                 } else {
-                    if let Err(e) = self.slots[idx].ensure_connected() {
+                    if let Err(e) = self.slots[idx].ensure_connected(start_time) {
                         self.status_msg = e;
                         return Task::none();
                     }
-                    self.slots[idx].playing = true;
-                    self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                    self.slots[idx].set_playing(true);
                     self.status_msg = format!("Running {}", self.slots[idx].info.name);
                     self.save_state();
-                    return self.run_slot_tick(idx);
                 }
             }
             Message::ChangeLedCount(delta) => {
                 let idx = self.selected_slot;
                 let next = (self.slots[idx].led_count as isize + delta).clamp(1, 120) as usize;
-                self.slots[idx].led_count = next;
-                self.slots[idx].strip.resize(next);
-                self.slots[idx].preview.resize(next, Rgb::BLACK);
-                self.slots[idx].tick_gen = self.slots[idx].tick_gen.wrapping_add(1);
+                self.slots[idx].set_led_count(next);
                 self.save_state();
-                if self.slots[idx].playing {
-                    return self.run_slot_tick(idx);
-                }
             }
             Message::ProfileNameChanged(s) => {
                 self.profile_name_input = s;
@@ -894,6 +853,7 @@ impl GuiApp {
             }
             Message::HideToTray => {
                 if self.tray.is_some() {
+                    self.window_hidden = true;
                     klar_rgb_core::diag::info("window hidden to tray");
                     trim_working_set();
                     return window::get_latest()
@@ -901,6 +861,8 @@ impl GuiApp {
                 }
             }
             Message::ShowFromTray => {
+                self.window_hidden = false;
+                self.sync_selected_preview();
                 klar_rgb_core::diag::info("window restored from tray");
                 return window::get_latest().and_then(|id| {
                     Task::batch([
@@ -941,12 +903,15 @@ impl GuiApp {
             _ => None,
         });
         let close = window::close_requests().map(|_| Message::CloseRequested);
-        if self.tray.is_some() {
-            let tray_poll = time::every(Duration::from_millis(200)).map(|_| Message::PollTray);
-            Subscription::batch([hot_reload, keys, close, tray_poll])
-        } else {
-            Subscription::batch([hot_reload, keys, close])
+        let mut subs = vec![hot_reload, keys, close];
+        // Only refresh the 72px LED preview while the window is visible and the selected slot is playing
+        if !self.window_hidden && self.active_slot().playing {
+            subs.push(time::every(Duration::from_millis(40)).map(|_| Message::PreviewTick));
         }
+        if self.tray.is_some() {
+            subs.push(time::every(Duration::from_millis(200)).map(|_| Message::PollTray));
+        }
+        Subscription::batch(subs)
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1401,11 +1366,8 @@ mod tests {
         });
         assert!(!app.scripts.is_empty());
         assert!(app.active_slot().script_error.is_none());
-        let expected_gen = app.active_slot().tick_gen;
-        let _ = app.update(Message::Tick {
-            slot_idx: 0,
-            expected_gen,
-        });
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = app.update(Message::PreviewTick);
         assert_eq!(app.active_slot().preview.len(), 10);
     }
 
