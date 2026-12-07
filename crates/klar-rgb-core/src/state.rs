@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::schedule::ScheduleEntry;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +28,7 @@ pub struct AppState {
     pub active_profile: Option<String>,
     pub devices: BTreeMap<String, DeviceState>,
     pub profiles: BTreeMap<String, Profile>,
+    pub schedules: Vec<ScheduleEntry>,
 }
 
 /// Default location for `state.json`, adjacent to the scripts directory
@@ -106,10 +108,37 @@ impl AppState {
 
     pub fn delete_profile(&mut self, name: &str) -> bool {
         let removed = self.profiles.remove(name).is_some();
-        if removed && self.active_profile.as_deref() == Some(name) {
-            self.active_profile = None;
+        if removed {
+            if self.active_profile.as_deref() == Some(name) {
+                self.active_profile = None;
+            }
+            self.schedules.retain(|s| s.profile != name);
         }
         removed
+    }
+
+    pub fn add_schedule(&mut self, hour: u8, minute: u8, profile: &str) -> bool {
+        if !self.profiles.contains_key(profile) {
+            return false;
+        }
+        self.schedules
+            .retain(|s| !(s.hour == hour && s.minute == minute));
+        self.schedules.push(ScheduleEntry {
+            hour,
+            minute,
+            profile: profile.to_owned(),
+        });
+        self.schedules.sort();
+        true
+    }
+
+    pub fn remove_schedule(&mut self, index: usize) -> bool {
+        if index < self.schedules.len() {
+            self.schedules.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn profile_names(&self) -> Vec<String> {
@@ -163,6 +192,7 @@ mod tests {
             active_profile: None,
             devices: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            schedules: Vec::new(),
         };
         state.devices.insert(
             "alienware:187c:1015".to_owned(),

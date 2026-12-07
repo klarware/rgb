@@ -19,9 +19,10 @@ use iced::{
     Subscription, Task, Theme, mouse, time, window,
 };
 use klar_rgb_core::{
-    AppState, AsyncRgbWorker, DeviceInfo, DeviceKind, DeviceState, DryRunDevice, LedStrip, Rgb,
-    ScriptRunner, default_state_path, encode_script_path, ensure_scripts_dir, list_hid_devices,
-    list_scripts, open_device, resolve_script_path,
+    AppState, AsyncRgbWorker, DeviceInfo, DeviceKind, DeviceState, DryRunDevice, LedStrip,
+    ProfileScheduler, Rgb, ScriptRunner, default_state_path, encode_script_path,
+    ensure_scripts_dir, list_hid_devices, list_scripts, local_time_hm, open_device, parse_hhmm,
+    resolve_script_path,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-rgb-64.rgba");
@@ -65,6 +66,9 @@ enum Message {
     SaveProfile,
     ApplyProfile(String),
     DeleteProfile(String),
+    ScheduleTimeChanged(String),
+    AddSchedule,
+    RemoveSchedule(usize),
     ToggleAutostart,
     KeyEvent {
         key: Key,
@@ -192,6 +196,8 @@ struct GuiApp {
     tray: Option<SystemTray>,
     autostart_enabled: bool,
     profile_name_input: String,
+    schedule_time_input: String,
+    scheduler: ProfileScheduler,
 }
 
 impl GuiApp {
@@ -275,6 +281,8 @@ impl GuiApp {
             "No HID devices found — Dry Run".to_owned()
         };
 
+        let scheduler = ProfileScheduler::new_seeded(&persisted.schedules, local_time_hm());
+
         let mut app = Self {
             scripts_dir: cfg.scripts_dir,
             state_path,
@@ -290,6 +298,8 @@ impl GuiApp {
             tray: SystemTray::spawn(),
             autostart_enabled: autostart::is_enabled(),
             profile_name_input: String::new(),
+            schedule_time_input: String::new(),
+            scheduler,
         };
 
         let cli_script = cfg.initial_script.filter(|p| p.is_file());
@@ -510,6 +520,14 @@ impl GuiApp {
                     self.status_msg =
                         format!("HID error ({}): {err}", self.active_slot().info.name);
                 }
+                if !self.persisted.schedules.is_empty()
+                    && let Some(hm) = local_time_hm()
+                    && let Some(profile) = self.scheduler.poll(&self.persisted.schedules, hm)
+                {
+                    let switch_task = self.apply_profile(&profile);
+                    self.status_msg = format!("Scheduled → {profile}");
+                    tasks.push(switch_task);
+                }
                 return Task::batch(tasks);
             }
             Message::SelectScript(path) => match fs::read_to_string(&path) {
@@ -699,9 +717,39 @@ impl GuiApp {
             }
             Message::DeleteProfile(name) => {
                 if self.persisted.delete_profile(&name) {
+                    self.scheduler
+                        .resync(&self.persisted.schedules, local_time_hm());
                     self.save_state();
                     self.sync_tray_profiles();
                     self.status_msg = format!("Deleted profile: {name}");
+                }
+            }
+            Message::ScheduleTimeChanged(s) => {
+                self.schedule_time_input = s;
+            }
+            Message::AddSchedule => {
+                let Some((hour, minute)) = parse_hhmm(&self.schedule_time_input) else {
+                    self.status_msg = "Enter time as HH:MM (24h, e.g. 23:00)".to_owned();
+                    return Task::none();
+                };
+                let Some(profile) = self.persisted.active_profile.clone() else {
+                    self.status_msg = "Select or save a profile first".to_owned();
+                    return Task::none();
+                };
+                if self.persisted.add_schedule(hour, minute, &profile) {
+                    self.schedule_time_input.clear();
+                    self.scheduler
+                        .resync(&self.persisted.schedules, local_time_hm());
+                    self.save_state();
+                    self.status_msg = format!("Scheduled {hour:02}:{minute:02} → {profile}");
+                }
+            }
+            Message::RemoveSchedule(idx) => {
+                if self.persisted.remove_schedule(idx) {
+                    self.scheduler
+                        .resync(&self.persisted.schedules, local_time_hm());
+                    self.save_state();
+                    self.status_msg = "Removed schedule".to_owned();
                 }
             }
             Message::ToggleAutostart => {
@@ -949,6 +997,39 @@ impl GuiApp {
                 ]
                 .spacing(2)
                 .padding([0, 4])
+                .into(),
+            );
+        }
+
+        sidebar_items.push(container(horizontal_rule(1)).padding([6, 8]).into());
+        sidebar_items.push(
+            row![text("SCHEDULES (24h)").size(10).color(FG_MUTED)]
+                .padding([4, 8])
+                .into(),
+        );
+        sidebar_items.push(
+            row![
+                text_input("23:00", &self.schedule_time_input)
+                    .on_input(Message::ScheduleTimeChanged)
+                    .on_submit(Message::AddSchedule)
+                    .size(11)
+                    .padding([4, 6])
+                    .width(Length::Fill),
+                toolbar_button("+ Add", BG_SELECTED, Message::AddSchedule),
+            ]
+            .spacing(4)
+            .padding([2, 8])
+            .into(),
+        );
+        for (idx, sched) in self.persisted.schedules.iter().enumerate() {
+            let label = format!("{} → {}", sched.time_label(), sched.profile);
+            sidebar_items.push(
+                row![
+                    text(label).size(11).color(FG_TEXT).width(Length::Fill),
+                    toolbar_button("×", BG_SIDEBAR, Message::RemoveSchedule(idx)),
+                ]
+                .spacing(2)
+                .padding([2, 8])
                 .into(),
             );
         }

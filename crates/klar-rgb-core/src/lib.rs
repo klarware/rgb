@@ -3,6 +3,7 @@ pub mod diag;
 pub mod drivers;
 pub mod error;
 pub mod led;
+pub mod schedule;
 pub mod script;
 pub mod state;
 pub mod transport;
@@ -13,6 +14,9 @@ pub use device::{
 pub use drivers::{AlienwareMonitorDevice, AsusAuraUsbDevice, DRIVERS, HidDriver, RazerUsbDevice};
 pub use error::CoreError;
 pub use led::{LedStrip, Rgb, hsv_to_rgb};
+pub use schedule::{
+    ProfileScheduler, ScheduleEntry, active_schedule_at, local_time_hm, parse_hhmm,
+};
 pub use script::{
     DEFAULT_TICK_INTERVAL, STARTER_SCRIPTS, ScriptRunner, default_scripts_dir, ensure_scripts_dir,
     list_scripts,
