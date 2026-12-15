@@ -115,6 +115,9 @@ pub fn run_tray_daemon(cfg: DaemonConfig) -> Result<(), String> {
                             }
                         }
                     }
+                    TrayEvent::DisplaySleep(asleep) => {
+                        server.set_display_asleep(asleep);
+                    }
                     TrayEvent::Quit => {
                         klar_rgb_core::diag::info("tray: quit requested");
                         server.request_stop();

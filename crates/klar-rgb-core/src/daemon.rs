@@ -221,6 +221,8 @@ pub struct RgbDaemonCore {
     status_msg: String,
     scheduler: ProfileScheduler,
     last_reconnect_attempt: Option<Instant>,
+    display_asleep: bool,
+    reconnect_after: Option<Instant>,
 }
 
 impl RgbDaemonCore {
@@ -337,6 +339,8 @@ impl RgbDaemonCore {
             status_msg,
             scheduler,
             last_reconnect_attempt: None,
+            display_asleep: false,
+            reconnect_after: None,
         };
 
         let fallback = scripts.first().cloned();
@@ -396,6 +400,28 @@ impl RgbDaemonCore {
         )
     }
 
+    /// Pause all USB HID workers while the display or system is asleep so USB polling
+    /// never wakes a sleeping monitor, and schedule a clean reconnect on wake.
+    pub fn set_display_asleep(&mut self, asleep: bool) {
+        if self.display_asleep == asleep {
+            return;
+        }
+        self.display_asleep = asleep;
+        if asleep {
+            crate::diag::info("display/system sleep — pausing USB HID workers");
+            for slot in &mut self.slots {
+                if !slot.info.is_dry_run {
+                    slot.worker = None;
+                }
+            }
+            self.reconnect_after = None;
+        } else {
+            crate::diag::info("display/system wake — scheduling USB HID reconnect");
+            self.reconnect_after = Some(Instant::now() + Duration::from_secs(2));
+            self.last_reconnect_attempt = None;
+        }
+    }
+
     pub fn tick_housekeeping(&mut self) -> bool {
         let mut profiles_changed = false;
         // 1. Hot-reload any script modified on disk
@@ -416,12 +442,16 @@ impl RgbDaemonCore {
             }
         }
 
-        // 2. Auto-reconnect disconnected USB HID devices (e.g. monitor sleep/wake)
+        // 2. Auto-reconnect disconnected USB HID devices (only while display is awake)
         let now = Instant::now();
-        let should_retry = self
-            .last_reconnect_attempt
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+        let wake_ready = self.reconnect_after.is_none_or(|t| now >= t);
+        let should_retry = !self.display_asleep
+            && wake_ready
+            && self
+                .last_reconnect_attempt
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
         if should_retry {
+            self.reconnect_after = None;
             let mut attempted = false;
             let start_time = self.start_time;
             for slot in &mut self.slots {
@@ -489,11 +519,15 @@ impl RgbDaemonCore {
             }
             let want_play = saved.playing.unwrap_or(self.slots[idx].playing);
             if want_play && (!self.dry_run_only || self.slots[idx].info.is_dry_run) {
-                match self.slots[idx].ensure_connected(start_time) {
-                    Ok(()) => self.slots[idx].set_playing(true),
-                    Err(e) => crate::diag::error(&format!(
-                        "profile '{name}' failed connecting {dev_id}: {e}"
-                    )),
+                if self.display_asleep && !self.slots[idx].info.is_dry_run {
+                    self.slots[idx].set_playing(true);
+                } else {
+                    match self.slots[idx].ensure_connected(start_time) {
+                        Ok(()) => self.slots[idx].set_playing(true),
+                        Err(e) => crate::diag::error(&format!(
+                            "profile '{name}' failed connecting {dev_id}: {e}"
+                        )),
+                    }
                 }
             } else {
                 self.slots[idx].set_playing(false);
@@ -825,6 +859,12 @@ impl DaemonServer {
     pub fn apply_profile(&self, name: &str, source: &str) {
         if let Ok(mut c) = self.core.lock() {
             c.apply_profile(name, source);
+        }
+    }
+
+    pub fn set_display_asleep(&self, asleep: bool) {
+        if let Ok(mut c) = self.core.lock() {
+            c.set_display_asleep(asleep);
         }
     }
 }

@@ -4,6 +4,7 @@ pub enum TrayEvent {
     Show,
     SwitchProfile(String),
     ToggleAutostart,
+    DisplaySleep(bool),
     Quit,
 }
 
@@ -24,8 +25,39 @@ mod imp {
     const WM_CONTEXTMENU: u32 = 0x007B;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_POWERBROADCAST: u32 = 0x0218;
     const WM_APP: u32 = 0x8000;
     const WM_TRAYICON: u32 = WM_APP + 1;
+
+    const PBT_APMSUSPEND: usize = 0x0004;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0x0000_0000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    /// Windows `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`).
+    const GUID_CONSOLE_DISPLAY_STATE: Guid = Guid {
+        data1: 0x6fe6_9556,
+        data2: 0x704a,
+        data3: 0x47a0,
+        data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+    };
+
+    #[repr(C)]
+    struct PowerBroadcastSetting {
+        power_setting: Guid,
+        data_length: u32,
+        data: [u8; 1],
+    }
 
     const NIM_ADD: u32 = 0x0000_0000;
     const NIM_DELETE: u32 = 0x0000_0002;
@@ -56,6 +88,7 @@ mod imp {
 
     static TRAY_SHARED: OnceLock<Mutex<TrayShared>> = OnceLock::new();
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static POWER_NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
     fn shared() -> &'static Mutex<TrayShared> {
         TRAY_SHARED.get_or_init(|| Mutex::new(TrayShared::default()))
@@ -171,6 +204,12 @@ mod imp {
         fn DestroyMenu(h_menu: *mut c_void) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
         fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn RegisterPowerSettingNotification(
+            h_recipient: *mut c_void,
+            power_setting_guid: *const Guid,
+            flags: u32,
+        ) -> *mut c_void;
+        fn UnregisterPowerSettingNotification(handle: *mut c_void) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -285,6 +324,35 @@ mod imp {
                 }
                 0
             }
+            WM_POWERBROADCAST => {
+                match wparam {
+                    PBT_APMSUSPEND => push_event(TrayEvent::DisplaySleep(true)),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        push_event(TrayEvent::DisplaySleep(false));
+                    }
+                    PBT_POWERSETTINGCHANGE if lparam != 0 => {
+                        // SAFETY: Win32 guarantees lparam points to POWERBROADCAST_SETTING for PBT_POWERSETTINGCHANGE.
+                        let pbs = lparam as *const PowerBroadcastSetting;
+                        unsafe {
+                            if (*pbs).power_setting == GUID_CONSOLE_DISPLAY_STATE
+                                && (*pbs).data_length >= 4
+                            {
+                                let state = std::ptr::read_unaligned(
+                                    std::ptr::addr_of!((*pbs).data) as *const u32,
+                                );
+                                // 0 = Display Off, 1 = Display On, 2 = Display Dimmed
+                                if state == 0 {
+                                    push_event(TrayEvent::DisplaySleep(true));
+                                } else if state == 1 {
+                                    push_event(TrayEvent::DisplaySleep(false));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                1
+            }
             WM_CLOSE => {
                 // SAFETY: Valid window handle owned by this tray thread.
                 unsafe {
@@ -295,6 +363,13 @@ mod imp {
                 0
             }
             WM_DESTROY => {
+                let pnotify = POWER_NOTIFY.swap(0, Ordering::AcqRel);
+                if pnotify != 0 {
+                    // SAFETY: Valid power notification handle returned by RegisterPowerSettingNotification.
+                    unsafe {
+                        UnregisterPowerSettingNotification(pnotify as *mut c_void);
+                    }
+                }
                 TRAY_HWND.store(0, Ordering::Release);
                 // SAFETY: Signals the tray message loop to exit cleanly.
                 unsafe {
@@ -368,6 +443,12 @@ mod imp {
                             let _ = tx.send(false);
                             return;
                         }
+                        let pnotify = RegisterPowerSettingNotification(
+                            hwnd,
+                            &GUID_CONSOLE_DISPLAY_STATE,
+                            DEVICE_NOTIFY_WINDOW_HANDLE,
+                        );
+                        POWER_NOTIFY.store(pnotify as isize, Ordering::Release);
                         TRAY_HWND.store(hwnd as isize, Ordering::Release);
                         let _ = tx.send(true);
 
