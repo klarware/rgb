@@ -400,17 +400,24 @@ impl RgbDaemonCore {
         )
     }
 
-    /// Pause all USB HID workers while the display or system is asleep so USB polling
-    /// never wakes a sleeping monitor, and schedule a clean reconnect on wake.
+    /// Suppress USB HID reconnect polling while the display or system is asleep so
+    /// disconnected monitor hubs are never poked awake, while keeping already-connected
+    /// PC devices active for scheduled profiles (e.g. bedtime `all_off`).
     pub fn set_display_asleep(&mut self, asleep: bool) {
         if self.display_asleep == asleep {
             return;
         }
         self.display_asleep = asleep;
         if asleep {
-            crate::diag::info("display/system sleep — pausing USB HID workers");
+            crate::diag::info(
+                "display/system sleep — suppressing USB HID reconnects (keeping connected devices active)",
+            );
             for slot in &mut self.slots {
-                if !slot.info.is_dry_run {
+                if !slot.info.is_dry_run && slot.has_hid_error() {
+                    crate::diag::info(&format!(
+                        "paused disconnected {} while display is asleep",
+                        slot.info.name
+                    ));
                     slot.worker = None;
                 }
             }
@@ -442,29 +449,42 @@ impl RgbDaemonCore {
             }
         }
 
-        // 2. Auto-reconnect disconnected USB HID devices (only while display is awake)
-        let now = Instant::now();
-        let wake_ready = self.reconnect_after.is_none_or(|t| now >= t);
-        let should_retry = !self.display_asleep
-            && wake_ready
-            && self
-                .last_reconnect_attempt
-                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
-        if should_retry {
-            self.reconnect_after = None;
-            let mut attempted = false;
-            let start_time = self.start_time;
+        // 2. Handle disconnected USB HID devices:
+        //    - While display is asleep: drop errored workers cleanly and do NOT probe/reopen USB.
+        //    - While display is awake: auto-reconnect disconnected playing devices after wake delay.
+        if self.display_asleep {
             for slot in &mut self.slots {
-                if !slot.info.is_dry_run
-                    && slot.playing
-                    && (slot.worker.is_none() || slot.has_hid_error())
-                {
-                    attempted = true;
-                    slot.try_reconnect(start_time);
+                if !slot.info.is_dry_run && slot.has_hid_error() {
+                    crate::diag::info(&format!(
+                        "paused disconnected {} while display is asleep",
+                        slot.info.name
+                    ));
+                    slot.worker = None;
                 }
             }
-            if attempted {
-                self.last_reconnect_attempt = Some(now);
+        } else {
+            let now = Instant::now();
+            let wake_ready = self.reconnect_after.is_none_or(|t| now >= t);
+            let should_retry = wake_ready
+                && self
+                    .last_reconnect_attempt
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+            if should_retry {
+                self.reconnect_after = None;
+                let mut attempted = false;
+                let start_time = self.start_time;
+                for slot in &mut self.slots {
+                    if !slot.info.is_dry_run
+                        && slot.playing
+                        && (slot.worker.is_none() || slot.has_hid_error())
+                    {
+                        attempted = true;
+                        slot.try_reconnect(start_time);
+                    }
+                }
+                if attempted {
+                    self.last_reconnect_attempt = Some(now);
+                }
             }
         }
 
